@@ -1,34 +1,38 @@
-// Schlanker fetch-Wrapper. Lesezugriffe sind offen (LAN); Schreibzugriffe
-// (Einstellungen) laufen über einen optionalen Admin-Token, den der Server
-// per Umgebungsvariable DOMAINRADAR_ADMIN_TOKEN verlangen kann. Der Token
-// wird nur in der Session des Browsers gehalten, nie serverseitig gespeichert.
+// Schlanker fetch-Wrapper. Lesezugriffe sind offen (LAN-Default); ist
+// serverseitig DOMAINRADAR_API_TOKEN gesetzt, muss jeder Request den
+// Bearer-Token mitschicken. Der Token wird nur in der Browser-Session
+// gehalten (sessionStorage), nie serverseitig gespeichert.
 const BASE = "";
 
-export function getAdminToken() {
+export function getApiToken() {
   try {
-    return sessionStorage.getItem("dr_admin_token") || "";
+    return sessionStorage.getItem("dr_api_token") || "";
   } catch {
     return "";
   }
 }
 
-export function setAdminToken(token) {
+export function setApiToken(token) {
   try {
-    if (token) sessionStorage.setItem("dr_admin_token", token);
-    else sessionStorage.removeItem("dr_admin_token");
+    if (token) sessionStorage.setItem("dr_api_token", token);
+    else sessionStorage.removeItem("dr_api_token");
   } catch {
     /* sessionStorage nicht verfügbar – Token greift dann nicht */
   }
 }
 
-function adminHeaders() {
-  const token = getAdminToken();
-  return token ? { "X-Admin-Token": token } : {};
+// Rückwärtskompatible Aliasnamen (Einstellungsseite)
+export const getAdminToken = getApiToken;
+export const setAdminToken = setApiToken;
+
+function authHeaders() {
+  const token = getApiToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
 async function requestJSON(path, options = {}) {
   const resp = await fetch(`${BASE}${path}`, {
-    headers: { Accept: "application/json", ...adminHeaders(), ...(options.headers || {}) },
+    headers: { Accept: "application/json", ...authHeaders(), ...(options.headers || {}) },
     ...options,
   });
   let body = null;
@@ -50,8 +54,27 @@ function getJSON(path) {
   return requestJSON(path, { method: "GET" });
 }
 
+function postJSON(path, body) {
+  return requestJSON(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: body === undefined ? "{}" : JSON.stringify(body),
+  });
+}
+
+function putJSON(path, body) {
+  return requestJSON(path, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
 export const api = {
   stats: () => getJSON("/api/stats"),
+  runs: () => getJSON("/api/runs"),
+  run: (stage) => postJSON(`/api/run/${encodeURIComponent(stage)}`),
+  check: (domain) => postJSON("/api/check", { domain }),
   startups: (params = {}) => {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
@@ -65,16 +88,6 @@ export const api = {
   categories: () => getJSON("/api/categories"),
 
   settings: () => getJSON("/api/settings"),
-  saveSettings: (values) =>
-    requestJSON("/api/settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ values }),
-    }),
-  testProvider: (provider, values) =>
-    requestJSON("/api/settings/test", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider, values }),
-    }),
+  saveSettings: (values) => putJSON("/api/settings", { values }),
+  testProvider: (provider, values) => postJSON("/api/settings/test", { provider, values }),
 };

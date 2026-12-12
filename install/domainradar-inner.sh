@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # DomainRadar – inneres Installationsskript, läuft im LXC.
-# Versions-Marker: DOMAINRADAR-INNER-VERSION 1
+# Versions-Marker: DOMAINRADAR-INNER-VERSION 4
 set -Eeuo pipefail
 
 APP_DIR="${APP_DIR:-/opt/domainradar}"
@@ -43,6 +43,13 @@ if ! id "$APP_USER" >/dev/null 2>&1; then
 fi
 
 msg_info "App-Dateien nach $APP_DIR"
+# Update-Fall: ältere Installationen können an Stellen, an denen das Repo
+# heute Verzeichnisse hat, noch Einzeldateien liegen haben (z. B. 'systemd'
+# als Datei durch frühere pct-push-Installationen). cp -r bricht daran mit
+# "cannot overwrite non-directory" ab. Deshalb vor dem Kopieren alles ausser
+# den Laufzeitdaten (SQLite-DB in data/, venv) entfernen.
+mkdir -p "$APP_DIR"
+find "$APP_DIR" -mindepth 1 -maxdepth 1 ! -name data ! -name venv -exec rm -rf -- {} +
 mkdir -p "$APP_DIR"/{src,web,data}
 cp -r /root/domainradar-src/. "$APP_DIR"/
 
@@ -58,6 +65,11 @@ msg_info "Python-Umgebung"
 python3 -m venv "$APP_DIR/venv"
 "$APP_DIR/venv/bin/pip" install --quiet --upgrade pip >/dev/null
 "$APP_DIR/venv/bin/pip" install --quiet -r "$APP_DIR/requirements.txt"
+# src-Layout ohne Paket-Metadaten (kein pyproject.toml): Paket über .pth-Datei
+# im venv sichtbar machen, damit "python -m domainradar.*" aus jedem
+# WorkingDirectory funktioniert (systemd-Units, cron, manuelle Läufe).
+SITE_PACKAGES="$("$APP_DIR/venv/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+echo "$APP_DIR/src" > "$SITE_PACKAGES/domainradar.pth"
 
 if [ -f "$APP_DIR/web/package.json" ]; then
   msg_info "Baue Web-Oberfläche (React + Vite)"
@@ -72,6 +84,7 @@ cat > "$APP_DIR/.env" <<EOF
 DOMAINRADAR_DB=$APP_DIR/data/domainradar.db
 DOMAINRADAR_PORT=$APP_PORT
 DOMAINRADAR_WEB=$APP_DIR/web/dist
+DOMAINRADAR_HOST=${DOMAINRADAR_HOST:-0.0.0.0}
 LLM_CHAIN=${LLM_CHAIN:-ollama,openrouter}
 OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://127.0.0.1:11434/v1}
 OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:3b}

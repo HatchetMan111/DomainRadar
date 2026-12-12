@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, getAdminToken, setAdminToken } from "./api.js";
+import { api, getApiToken, setApiToken } from "./api.js";
 
 // Einstellungsseite. Bewusst ohne Passwort-Feld-Verhalten: der API-Key wird
 // maskiert angezeigt und muss zum Ändern neu eingegeben werden. So landet er
@@ -12,7 +12,7 @@ export default function Settings({ onSaved }) {
   const [msg, setMsg] = useState(null);
   const [testing, setTesting] = useState("");
   const [testResult, setTestResult] = useState({});
-  const [adminToken, setAdminTokenState] = useState(() => getAdminToken());
+  const [adminToken, setAdminTokenState] = useState(() => getApiToken());
 
   const load = async () => {
     setLoading(true);
@@ -111,15 +111,15 @@ export default function Settings({ onSaved }) {
         </div>
         <div className="settings-actions">
           <label className="token-field">
-            Admin-Token
+            API-Token (Bearer)
             <input
               type="password"
               autoComplete="off"
-              placeholder="nur nötig, wenn serverseitig gesetzt"
+              placeholder="nur nötig, wenn DOMAINRADAR_API_TOKEN gesetzt ist"
               value={adminToken}
               onChange={(e) => {
                 setAdminTokenState(e.target.value);
-                setAdminToken(e.target.value);
+                setApiToken(e.target.value);
               }}
             />
           </label>

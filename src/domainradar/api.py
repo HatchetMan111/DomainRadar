@@ -3,19 +3,25 @@
 Read-only. Liefert die eigene `web/dist` als statisches Frontend aus und
 darunter die JSON-API.
 
-Sinnvolle Defaults: BIND ist `0.0.0.0`, damit die Web-UI aus dem LAN erreichbar
-ist. Das ist bewusst so – aber ohne Authentifizierung. Wer den Port nach außen
-öffnet, stellt eine öffentliche Beobachtungsdatenbank ins Netz. Der Installer
-weist darauf hin.
+Sicherheitshinweise:
+- Default-BIND ist `127.0.0.1` (nur lokal). Für LAN-Zugriff explizit
+  `DOMAINRADAR_HOST=0.0.0.0` setzen.
+- Optional: `DOMAINRADAR_API_TOKEN` in der Umgebung setzen, dann müssen
+  alle /api/*-Requests einen `Authorization: Bearer <token>`-Header senden.
+- CORS ist auf gleiche Origin beschränkt (kein Cross-Origin-Zugriff).
 """
 
 from __future__ import annotations
 
 import csv
-import hmac
 import io
 import logging
 import os
+import secrets
+import shlex
+import subprocess
+import sys
+import threading
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -29,51 +35,75 @@ from .domains import display_name
 log = logging.getLogger("domainradar.api")
 
 DB_PATH = os.environ.get("DOMAINRADAR_DB", "/opt/domainradar/data/domainradar.db")
-# Optionales Schreib-Passwort. Ist DOMAINRADAR_ADMIN_TOKEN gesetzt, brauchen
-# PUT /api/settings und POST /api/settings/test den Header `X-Admin-Token`.
-# Ohne Token bleibt die App offen – das ist der dokumentierte LAN-Default,
-# aber mit gesetztem Token wird Settings-Schreiben (und damit der SSRF-ähnliche
-# Verbindungstest auf beliebige URLs) abgesichert.
-ADMIN_TOKEN = os.environ.get("DOMAINRADAR_ADMIN_TOKEN", "")
 WEB_DIST = Path(os.environ.get("DOMAINRADAR_WEB", "/opt/domainradar/web"))
-HOST = os.environ.get("DOMAINRADAR_HOST", "0.0.0.0")
+# Default auf 127.0.0.1 – sicherer. Für LAN: explizit 0.0.0.0 setzen.
+HOST = os.environ.get("DOMAINRADAR_HOST", "127.0.0.1")
 PORT = int(os.environ.get("DOMAINRADAR_PORT", "8477"))
+# Optionaler API-Token für Bearer-Auth (leer = keine Auth)
+API_TOKEN = os.environ.get("DOMAINRADAR_API_TOKEN", "").strip()
 
 
-def _require_admin(request: Request) -> None:
-    """Schreibzugriff nur mit Admin-Token, wenn einer konfiguriert ist."""
-    if not ADMIN_TOKEN:
-        return
-    token = request.headers.get("x-admin-token", "")
-    if not hmac.compare_digest(token, ADMIN_TOKEN):
-        raise HTTPException(status_code=401, detail="Admin-Token erforderlich oder falsch")
+def _check_auth(request: Request) -> None:
+    """Bearer-Token prüfen, falls DOMAINRADAR_API_TOKEN gesetzt ist.
+
+    Wenn kein Token konfiguriert ist, ist die API offen (nur für lokalen
+    Betrieb auf 127.0.0.1 gedacht). Mit Token: konstanter Vergleich via
+    secrets.compare_digest gegen Timing-Angriffe.
+    """
+    if not API_TOKEN:
+        return  # keine Auth konfiguriert
+    header = request.headers.get("Authorization", "")
+    if not header.startswith("Bearer "):
+        raise HTTPException(
+            status_code=401,
+            detail="Authorization: Bearer <token> fehlt",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    token = header.removeprefix("Bearer ").strip()
+    if not secrets.compare_digest(token, API_TOKEN):
+        raise HTTPException(
+            status_code=403,
+            detail="Token ungültig",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 
 def create_app(db_path: str = DB_PATH) -> FastAPI:
     app = FastAPI(
         title="DomainRadar",
         description="Lokaler Radar für neu beobachtete .de-Domains",
-        version="0.1.0",
+        version="0.2.0",
     )
+
+    # CORS: nur gleiche Origin (kein Cross-Origin). Für lokales Frontend
+    # reicht das; wer ein externes Frontend anbinden will, kann
+    # DOMAINRADAR_CORS_ORIGINS setzen.
+    cors_origins_env = os.environ.get("DOMAINRADAR_CORS_ORIGINS", "").strip()
+    allow_origins = [o.strip() for o in cors_origins_env.split(",") if o.strip()] if cors_origins_env else []
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=allow_origins,
         allow_methods=["GET", "PUT", "POST"],
-        allow_headers=["*"],
+        allow_headers=["Authorization", "Content-Type", "Accept"],
     )
 
     db = Database(db_path)
 
+    # ── API-Endpunkte (mit optionaler Auth) ──────────────────────────────
+
     @app.get("/api/health")
-    def health():
-        return {"status": "ok", "database": db_path}
+    def health(request: Request):
+        _check_auth(request)
+        return {"status": "ok", "database": db_path, "version": "0.2.0"}
 
     @app.get("/api/stats")
-    def stats():
+    def stats(request: Request):
+        _check_auth(request)
         return db.stats()
 
     @app.get("/api/startups")
     def startups(
+        request: Request,
         view: str = Query("market", pattern="^(market|leads)$"),
         country: str | None = None,
         category: str | None = None,
@@ -84,6 +114,7 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         offset: int = Query(0, ge=0),
         sort: str = Query("newest", pattern="^(newest|oldest|confidence|leadscore)$"),
     ):
+        _check_auth(request)
         from . import config
 
         settings = config.load(db)
@@ -104,13 +135,13 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
             offset=offset,
             sort=sort,
         )
-        # Lesbare Form für IDNs ergänzen; `domain` bleibt der technische Key.
         for hit in result["hits"]:
             hit["display_name"] = display_name(hit["domain"])
         return result
 
     @app.get("/api/domain/{domain}")
-    def domain_detail(domain: str):
+    def domain_detail(request: Request, domain: str):
+        _check_auth(request)
         row = db.get_domain(domain)
         if row is None:
             raise HTTPException(status_code=404, detail="Domain unbekannt")
@@ -125,7 +156,8 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         return {**data, "changes": [dict(c) for c in changes]}
 
     @app.get("/api/changes")
-    def changes(limit: int = Query(100, ge=1, le=500)):
+    def changes(request: Request, limit: int = Query(100, ge=1, le=500)):
+        _check_auth(request)
         rows = db.conn.execute(
             """SELECT domain, kind, detected_at, detail FROM changes
                 ORDER BY detected_at DESC LIMIT ?""",
@@ -134,7 +166,8 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         return {"hits": [dict(r) for r in rows]}
 
     @app.get("/api/categories")
-    def categories():
+    def categories(request: Request):
+        _check_auth(request)
         rows = db.conn.execute(
             """SELECT category, COUNT(*) AS count FROM domains
                 WHERE category IS NOT NULL GROUP BY category ORDER BY count DESC"""
@@ -144,8 +177,8 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
     # ---------- Einstellungen ----------
 
     @app.get("/api/settings")
-    def get_settings():
-        """Wirksame Konfiguration – Geheimnisse maskiert."""
+    def get_settings(request: Request):
+        _check_auth(request)
         from . import config
 
         settings = config.load(db)
@@ -157,14 +190,8 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         }
 
     @app.put("/api/settings")
-    def put_settings(payload: dict, request: Request):
-        _require_admin(request)
-        """Einstellungen speichern.
-
-        Bewusst ein `PUT` mit vollständigem Objekt: so kann die Oberfläche
-        einen leeren Wert mitschicken, ohne dass ein Teil-Update mehrere
-        Schreibzugriffe braucht.
-        """
+    def put_settings(request: Request, payload: dict):
+        _check_auth(request)
         from . import config
 
         if not isinstance(payload, dict):
@@ -182,13 +209,8 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         }
 
     @app.post("/api/settings/test")
-    def test_setting(payload: dict, request: Request):
-        _require_admin(request)
-        """Verbindung zu einem Provider prüfen.
-
-        Ein echter Minimal-Call, kein Port-Check: ein offener Port sagt nichts
-        darüber, ob Modell und Endpunkt zusammenpassen.
-        """
+    def test_setting(request: Request, payload: dict):
+        _check_auth(request)
         from . import config
 
         provider = str(payload.get("provider", "")).strip().lower()
@@ -197,8 +219,6 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
                 status_code=422, detail="provider muss 'ollama' oder 'openrouter' sein"
             )
 
-        # Noch nicht gespeicherte Werte mitverwenden, damit man testen kann,
-        # bevor man speichert.
         settings = config.load(db)
         for key, value in (payload.get("values") or {}).items():
             if key not in config.DEFAULTS or value is None:
@@ -211,10 +231,125 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
 
         return config.test_connection(provider, settings)
 
-    # ---------- Feed ----------
+    # ---------- Manueller Pipeline-Trigger ----------
+
+    STAGES = ("collect", "enrich", "classify", "changes")
+    run_dir = Path(DB_PATH).parent
+    running: dict[str, subprocess.Popen] = {}
+
+    def _stage_pid(stage: str) -> int | None:
+        """PID der laufenden Stufe oder None; räumt tote PID-Dateien auf."""
+        proc = running.get(stage)
+        if proc is not None:
+            if proc.poll() is None:
+                return proc.pid
+            running.pop(stage, None)
+            (run_dir / f"run-{stage}.pid").unlink(missing_ok=True)
+            return None
+        pid_file = run_dir / f"run-{stage}.pid"
+        if not pid_file.exists():
+            return None
+        try:
+            pid = int(pid_file.read_text().strip())
+            os.kill(pid, 0)
+            return pid
+        except (ValueError, ProcessLookupError, PermissionError, OSError):
+            pid_file.unlink(missing_ok=True)
+            return None
+
+    @app.get("/api/runs")
+    def runs_status(request: Request):
+        _check_auth(request)
+        all_pid = _stage_pid("all")
+        out = []
+        for s in STAGES:
+            pid = all_pid or _stage_pid(s)
+            log_file = run_dir / ("run-all.log" if all_pid else f"run-{s}.log")
+            tail: list[str] = []
+            if log_file.exists():
+                tail = log_file.read_text(errors="replace").splitlines()[-5:]
+            out.append({"stage": s, "running": pid is not None, "pid": pid, "log_tail": tail})
+        return {"ok": True, "runs": out}
+
+    @app.post("/api/run/{stage}")
+    def run_stage(stage: str, request: Request):
+        _check_auth(request)
+        stage = stage.strip().lower()
+        if stage == "all":
+            stages = list(STAGES)
+        elif stage in STAGES:
+            stages = [stage]
+        else:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Unbekannte Stufe: {stage!r} (erlaubt: {', '.join(STAGES)} oder 'all')",
+            )
+        for s in stages:
+            pid = _stage_pid(s)
+            if pid is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Stufe '{s}' läuft bereits (PID {pid})",
+                )
+        if _stage_pid("all") is not None:
+            raise HTTPException(status_code=409, detail="'all' läuft bereits")
+        label = "all" if stage == "all" else stage
+        cmd = " && ".join(f"{shlex.quote(sys.executable)} -m domainradar.{s}" for s in stages)
+        log_file = run_dir / f"run-{label}.log"
+        with open(log_file, "ab", buffering=0) as lf:
+            proc = subprocess.Popen(
+                ["/bin/sh", "-c", cmd],
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        running[label] = proc
+        (run_dir / f"run-{label}.pid").write_text(str(proc.pid))
+        log.info("Pipeline manuell gestartet (%s, PID %d)", cmd, proc.pid)
+        return {"ok": True, "stage": label, "pid": proc.pid, "log": str(log_file)}
+
+    # ---------- Direkt-Prüfung einer Domain ----------
+
+    @app.post("/api/check")
+    def check_domain(request: Request, payload: dict):
+        """Domain direkt prüfen: in DB aufnehmen, Abruf + Klassifikation im Hintergrund."""
+        _check_auth(request)
+        from . import classifier as classifier_mod
+        from . import enricher
+        from .domains import DomainFilter
+
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="JSON-Objekt erwartet")
+        raw = str(payload.get("domain", "")).strip()
+        domain = DomainFilter((".de",)).accept(raw)
+        if not domain:
+            raise HTTPException(
+                status_code=422,
+                detail="Ungültige Domain – nur .de (z. B. muster.de)",
+            )
+        if db.get_domain(domain) is None:
+            # Manueller Eintrag: first_seen = jetzt, Quelle "manual"
+            db.insert_domains([{"domain": domain, "log_name": "manual"}])
+
+        def _job() -> None:
+            try:
+                enricher.enrich_one(db, domain)
+            except Exception:
+                log.exception("Direkt-Abruf fehlgeschlagen: %s", domain)
+            try:
+                classifier_mod.classify_one(db, domain)
+            except Exception:
+                log.exception("Direkt-Klassifikation fehlgeschlagen: %s", domain)
+
+        threading.Thread(target=_job, daemon=True, name=f"check-{domain}").start()
+        return {"ok": True, "domain": domain, "status": "queued",
+                "detail": "Abruf + Klassifikation laufen im Hintergrund"}
+
+    # ---------- Feed & Export ----------
 
     @app.get("/feed.xml", response_class=PlainTextResponse)
-    def feed():
+    def feed(request: Request):
+        _check_auth(request)
         rows = db.conn.execute(
             """SELECT domain, title, summary_de, first_seen FROM domains
                 WHERE title IS NOT NULL
@@ -243,7 +378,7 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         return PlainTextResponse(body, media_type="application/rss+xml")
 
     @app.get("/export/leads.csv", response_class=PlainTextResponse)
-    def export_leads():
+    def export_leads(request: Request):
         """Leads als CSV. Mit korrektem Quoting und Formelschutz.
 
         Titel stammen von fremden Webseiten – ein Wert wie `=HEUTE()` oder mit
@@ -251,6 +386,7 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         als Formel laufen. Deshalb csv-Modul statt String-Verkettung und ein
         führendes `'` vor Zeichen, die Tabellenkalkulationen ausführen.
         """
+        _check_auth(request)
         from . import config
 
         settings = config.load(db)
@@ -287,6 +423,21 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
             headers={"Content-Disposition": 'attachment; filename="domainradar-leads.csv"'},
         )
 
+    @app.get("/export/leads.json")
+    def export_leads_json(request: Request):
+        """Leads als JSON – maschinenlesbar für CRM-Import."""
+        _check_auth(request)
+        from . import config
+
+        settings = config.load(db)
+        targets = tuple(
+            t.strip()
+            for t in str(settings.get("target_categories", "")).split(",")
+            if t.strip()
+        )
+        rows = db.search(view="leads", target_categories=targets, limit=5000)
+        return JSONResponse({"leads": rows["hits"], "total": rows["total"]})
+
     # ---------- Statisches Frontend ----------
 
     dist = _resolve_web_dist()
@@ -321,6 +472,7 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
                 {
                     "app": "DomainRadar",
                     "status": "ok",
+                    "version": "0.2.0",
                     "hint": "Web-Build fehlt. Bitte 'npm ci && npm run build' in web/ ausführen.",
                     "api": "/api/startups",
                 }
@@ -330,24 +482,18 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
 
 
 def _resolve_web_dist() -> Path | None:
-    """Web-Build finden, ohne auf einen festen Installationspfad zu bestehen.
-
-    Reihenfolge: Umgebungsvariable, Installationspfad, Repo-relative `web/dist`.
-    So läuft die API sowohl im LXC als auch in der Entwicklung.
-    """
+    """Web-Build finden, ohne auf einen festen Installationspfad zu bestehen."""
     env_web = os.environ.get("DOMAINRADAR_WEB")
     candidates = []
     if env_web:
         candidates.append(Path(env_web))
     here = Path(__file__).resolve()
-    # src/domainradar/api.py → Projektwurzel ist zwei Ebenen höher
     candidates.append(here.parent.parent.parent / "web" / "dist")
     candidates.append(Path("/opt/domainradar/web/dist"))
 
     for cand in candidates:
         if (cand / "index.html").exists():
             return cand
-    # Fallback: Verzeichnis mit dem Build ausgeben, auch wenn index.html fehlt
     for cand in candidates:
         if cand.exists():
             return cand
@@ -372,11 +518,7 @@ def _xml_escape(text: str) -> str:
 
 
 def create_app_for_env() -> FastAPI:
-    """App mit Umgebungsvariablen bauen – für `uvicorn domainradar.api:app`.
-
-    Bewusst erst beim Aufruf: so lässt sich das Modul importieren und testen,
-    ohne dass ein Verzeichnis unter /opt existieren muss.
-    """
+    """App mit Umgebungsvariablen bauen – für `uvicorn domainradar.asgi:app`."""
     return create_app(DB_PATH)
 
 
@@ -384,6 +526,11 @@ def main() -> None:
     import uvicorn
 
     logging.basicConfig(level=logging.INFO)
+    if HOST == "0.0.0.0" and not API_TOKEN:
+        log.warning(
+            "API bindet an 0.0.0.0 ohne Authentifizierung (DOMAINRADAR_API_TOKEN leer). "
+            "Nur im vertrauenswürdigen LAN betreiben oder Token setzen."
+        )
     uvicorn.run(create_app(DB_PATH), host=HOST, port=PORT, log_level="info")
 
 

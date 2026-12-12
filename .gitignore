@@ -1,8 +1,13 @@
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 node_modules/
 web/dist/
+web/node_modules/
 data/
 *.db
 *.db-wal
@@ -11,3 +16,15 @@ data/
 
 # Artefakt des Installer-Mocks (wget-Attrappe schreibt URL-Pfade)
 https:/
+.env.local
+.env.*.local
+*.log
+.DS_Store
+Thumbs.db
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.coverage
+htmlcov/

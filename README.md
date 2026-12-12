@@ -176,11 +176,11 @@ Alle mit `Persistent=true`, verpasste Läufe werden nachgeholt.
 **Radar** — die Beobachtungsdatenbank.
 
 **Einstellungen** — LLM-Provider, API-Keys, Erfassungslimits, Zielkategorien.
-Mit Verbindungstest pro Provider.
+Mit Verbindungstest pro Provider. Die Zielkategorien (kommagetrennt, z. B. `software,energy,smart-home`) bestimmen, in welche Branchen der Klassifikator neue Domains einordnet.
 
 Innerhalb des Radars zwei Ansichten:
 
-**Markt** — alle beobachteten Domains, nach Kategorie und Zeit filterbar.
+**Markt** — alle beobachteten Domains, nach Kategorie und Zeit filterbar. Über die Chips **24 h / 7 Tage / 30 Tage / alle** siehst du nur die wirklich neuen. Eine einzelne Adresse prüfst du über **„Adresse direkt prüfen“** – die Domain wird sofort abgerufen und eingeordnet (`POST /api/check`).
 
 **Leads** — nur Domains mit erkennbarem Produkt und Betreiber, inklusive
 Firmenname, Rechtsform und einem erklärbaren Score:
@@ -308,6 +308,10 @@ pct exec <CT-ID> -- journalctl -u domainradar-collect -n 50 --no-pager
 
 # Manuell eine Stufe starten
 pct exec <CT-ID> -- bash -c 'cd /opt/domainradar && set -a && . ./.env && set +a && venv/bin/python -m domainradar.collector -v'
+
+Geht auch ohne Konsole: Button **„⟳ Jetzt abrufen“** im Radar startet die
+Pipeline (collect → enrich → classify → changes) im Hintergrund.
+API: `POST /api/run/{collect|enrich|classify|changes|all}`, Status: `GET /api/runs`.
 ```
 
 Der Installer gibt bei Fehlern immer die **vollständige Fehlkette** aus: Exit-Code,

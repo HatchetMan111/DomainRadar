@@ -177,7 +177,8 @@ require_host_prereqs() {
 }
 
 find_ct_by_hostname() {
-  pct list 2>/dev/null | awk -v h="$CT_HOSTNAME" 'NR>1 && $2==h {print $1; exit}'
+  # pct list: "VMID Status Lock Name" – der Hostname steht im LETZTEN Feld
+  pct list 2>/dev/null | awk -v h="$CT_HOSTNAME" 'NR>1 && $NF==h {print $1; exit}'
 }
 
 next_free_ctid() {
@@ -190,9 +191,43 @@ next_free_ctid() {
 }
 
 pick_storage() {
-  if [ -n "$CT_STORAGE" ]; then echo "$CT_STORAGE"; return; fi
-  pvesm status 2>/dev/null | awk -F'[[:space:]]+' '$NF=="rootdir" {print $1; exit}' | head -1 \
-    || echo "local-lvm"
+  # 1) explizit per --storage vorgegeben → Existenz gegen pvesm prüfen
+  if [ -n "$CT_STORAGE" ]; then
+    if pvesm status 2>/dev/null | awk '{print $1}' | grep -qx -- "$CT_STORAGE"; then
+      echo "$CT_STORAGE"
+      return
+    fi
+    die "Storage '$CT_STORAGE' existiert nicht auf diesem Host – bitte --storage korrigieren (pvesm status)"
+  fi
+
+  local storage="" cfg="${PVE_STORAGE_CFG:-/etc/pve/storage.cfg}"
+
+  # 2) /etc/pve/storage.cfg lesen: erstes Storage mit content=rootdir.
+  #    WICHTIG: pvesm status hat KEINE Content-Spalte – dort steht nie
+  #    "rootdir" im letzten Feld (nur Name Type Status Total Used Avail %).
+  if [ -r "$cfg" ]; then
+    storage="$(awk '
+      /^[^[:space:]#]/ { name = $2 }
+      /^[[:space:]]*content/ && name != "" {
+        n = split($2, a, ",")
+        for (i = 1; i <= n; i++) if (a[i] == "rootdir") { print name; found = 1; exit }
+      }
+    ' "$cfg")"
+  fi
+
+  # 3) Fallback: aktives Storage eines container-tauglichen Typs aus
+  #    pvesm status, Block-Storage-Typen vor reinem dir bevorzugt
+  if [ -z "$storage" ]; then
+    storage="$(pvesm status 2>/dev/null | awk '
+      $3 == "active" {
+        if ($2 ~ /^(lvmthin|lvm|zfspool|zfs|rbd|cephfs|nfs|cifs|btrfs|iscsi|iscsidirect|drbd)$/) { print $1; ok = 1; exit }
+        if ($2 == "dir" && d == "") d = $1
+      }
+      END { if (!ok && d != "") print d }')"
+  fi
+
+  # 4) letzter Fallback: klassischer PVE-Default
+  echo "${storage:-local-lvm}"
 }
 
 pick_template() {
@@ -212,11 +247,40 @@ pick_template() {
   echo "local:$ref"
 }
 
+ct_status() {
+  # Wertet pct status robust aus: "running", "stopped" oder "missing".
+  # Exit-Code 2 (stopped/missing) wird mit || true entschaerft, damit die
+  # ERR-Falle (set -o pipefail) nicht vor der Auswertung feuert.
+  # 2>&1: manche PVE-Versionen melden den Status/die Fehlermeldung nur auf stderr.
+  local id=$1 out
+  out="$(pct status "$id" 2>&1 || true)"
+  case "$out" in
+    *"does not exist"*|*"not exist"*|*"No such"*) echo "missing" ;;
+    *) printf '%s\n' "$out" | awk 'NR==1 {print $2}' ;;
+  esac
+}
+
 verify_ct_started() {
-  local id=$1
-  local status
-  status="$(pct status "$id" 2>/dev/null | awk '{print $2}')"
-  [ "$status" = "running" ] || die "Container $id läuft nicht (Status: ${status:-unbekannt})"
+  local id=$1 status
+  status="$(ct_status "$id")"
+  if [ "$status" = "running" ]; then
+    msg_ok "Container $id läuft"
+    return 0
+  fi
+  if [ "$status" = "missing" ]; then
+    die "Container $id existiert nicht auf diesem Host (nodes/$(hostname)/lxc/$id.conf fehlt). pct list prüfen – falls der Container gelöscht wurde, frisch installieren (ohne --update)."
+  fi
+  msg_info "Container $id ist nicht aktiv (Status: ${status:-unbekannt}) – starte ihn"
+  pct start "$id" || die "pct start $id ist fehlgeschlagen"
+  local _ waited=0
+  for _ in $(seq 1 30); do
+    status="$(ct_status "$id")"
+    [ "$status" = "running" ] && break
+    [ "$status" = "missing" ] && die "Container $id ist während des Starts verschwunden (Config fehlt)"
+    sleep 2
+    waited=$((waited + 2))
+  done
+  [ "$status" = "running" ] || die "Container $id läuft auch ${waited}s nach pct start nicht (Status: ${status:-unbekannt})"
   msg_ok "Container $id läuft"
 }
 
@@ -269,13 +333,16 @@ do_install() {
 
   ctid="${CT_ID:-$(next_free_ctid)}"
   CT_ID="$ctid"  # für on_error sichtbar
+  [[ "$ctid" =~ ^[0-9]+$ ]] || die "Ungültige Container-ID: '$ctid'"
+  [[ "$CT_ROOTFS" =~ ^[0-9]+$ ]] || die "Ungültige Diskgröße in GB: '$CT_ROOTFS'"
   storage="$(pick_storage)"
+  [ -n "$storage" ] || die "Kein geeignetes Storage gefunden – bitte --storage <name> angeben"
   template="${CT_TEMPLATE:-$(pick_template)}"
 
   if [ "$MODE" = "update" ]; then
     msg_info "Aktualisiere Container $ctid"
   else
-    msg_info "Erstelle Container $ctid"
+    msg_info "Erstelle Container $ctid (Storage: $storage, rootfs ${CT_ROOTFS} GB)"
     pct create "$ctid" "$template" \
       --hostname "$CT_HOSTNAME" \
       --cores "$CT_CORES" \
@@ -328,11 +395,16 @@ do_install() {
   tar -xzf "$tarball" -C "$work" --strip-components=1 || die "Entpacken fehlgeschlagen"
   rm -rf "$work/.git"
 
-  pct push "$ctid" "$work/src" /root/domainradar-src/src --perms 0755 >/dev/null
-  pct push "$ctid" "$work/web" /root/domainradar-src/web --perms 0755 >/dev/null
-  pct push "$ctid" "$work/systemd" /root/domainradar-src/systemd --perms 0755 >/dev/null
-  pct push "$ctid" "$work/requirements.txt" /root/domainradar-src/requirements.txt --perms 0644 >/dev/null
-  pct push "$ctid" "$stage/inner.sh" /root/domainradar-inner.sh --perms 0700 >/dev/null
+  # pct push ist bei Verzeichnissen unzuverlaessig (legt das Ziel teils als
+  # Datei an, teils bricht es ohne Zielverzeichnis ab). Deshalb deterministisch:
+  # ein Tarball pushen und im Container entpacken.
+  # Staging-Verzeichnis frisch aufbauen: fruehere (evtl. kaputte) Pushes liegen lassen.
+  pct exec "$ctid" -- sh -c 'rm -rf /root/domainradar-src && mkdir -p /root/domainradar-src' || die "Konnte /root/domainradar-src in Container $ctid nicht anlegen"
+  tar -czf "$stage/payload.tar.gz" -C "$work" src web systemd requirements.txt || die "Payload-Tarball packen fehlgeschlagen"
+  pct push "$ctid" "$stage/payload.tar.gz" /root/domainradar-payload.tar.gz --perms 0644 >/dev/null || die "pct push (payload.tar.gz) nach Container $ctid fehlgeschlagen"
+  pct exec "$ctid" -- tar -xzf /root/domainradar-payload.tar.gz -C /root/domainradar-src || die "Entpacken des Payloads in Container $ctid fehlgeschlagen"
+  pct exec "$ctid" -- rm -f /root/domainradar-payload.tar.gz || true
+  pct push "$ctid" "$stage/inner.sh" /root/domainradar-inner.sh --perms 0700 >/dev/null || die "pct push (inner.sh) nach Container $ctid fehlgeschlagen"
 
   msg_info "Führe Installation im Container aus"
   LOG_FILE="${LOG_FILE:-/tmp/domainradar-install.log}"
@@ -398,6 +470,23 @@ verify_installation() {
 
   if [ "$code" = "200" ]; then
     msg_ok "Web-UI antwortet (HTTP 200 auf Port $WEB_PORT)"
+    # Auch die Container-IP testen: ein Bind auf 127.0.0.1 ist innen grün,
+    # von außen aber nicht erreichbar.
+    local lan_ip="" code_lan="" _
+    lan_ip="$(pct exec "$id" -- hostname -I 2>/dev/null | awk '{print $1}')"
+    if [ -n "$lan_ip" ] && [ "$lan_ip" != "127.0.0.1" ]; then
+      for _ in $(seq 1 10); do
+        code_lan="$(pct exec "$id" -- curl -s -o /dev/null -w '%{http_code}' -m 4 "http://$lan_ip:$WEB_PORT/api/health" 2>/dev/null || true)"
+        [ "$code_lan" = "200" ] && break
+        sleep 1
+      done
+      if [ "$code_lan" = "200" ]; then
+        msg_ok "Web-UI auch über Container-IP erreichbar (http://$lan_ip:$WEB_PORT)"
+      else
+        msg_error "Web-UI antwortet auf 127.0.0.1, aber nicht auf $lan_ip (HTTP ${code_lan:-keine Antwort}) – API lauscht nur lokal? DOMAINRADAR_HOST prüfen"
+        die "Verifikation fehlgeschlagen"
+      fi
+    fi
   else
     msg_error "Web-UI antwortet nicht (HTTP ${code:-keine Antwort})"
     pct exec "$id" -- journalctl -u domainradar-api -n 30 --no-pager >&2 || true

@@ -338,9 +338,9 @@ class TestConnectionTestEndpoint:
         assert "Key" in body["message"]
 
 
-class TestAdminToken:
-    """Schreibzugriffe sind offen, solange kein Token gesetzt ist – und
-    geschlossen, sobald einer gesetzt ist."""
+class TestBearerAuth:
+    """Ohne DOMAINRADAR_API_TOKEN ist die API offen; mit Token braucht jeder
+    /api/*-Request einen Bearer-Header. Schreibzugriffe eingeschlossen."""
 
     def test_open_without_token(self, client):
         res = client.put(
@@ -348,32 +348,39 @@ class TestAdminToken:
         )
         assert res.status_code == 200
 
-    def test_closed_with_token(self, client, monkeypatch):
+    def test_closed_with_token_missing_header(self, client, monkeypatch):
         import domainradar.api as api_mod
 
-        monkeypatch.setattr(api_mod, "ADMIN_TOKEN", "geheim123")
-        # ohne Header → 401
+        monkeypatch.setattr(api_mod, "API_TOKEN", "geheim123")
         assert client.put(
             "/api/settings", json={"values": {"ollama_model": "x"}}
         ).status_code == 401
-        # mit falschem Token → 401
+
+    def test_closed_with_token_wrong_token(self, client, monkeypatch):
+        import domainradar.api as api_mod
+
+        monkeypatch.setattr(api_mod, "API_TOKEN", "geheim123")
         assert client.put(
             "/api/settings",
             json={"values": {"ollama_model": "x"}},
-            headers={"X-Admin-Token": "falsch"},
-        ).status_code == 401
-        # mit richtigem Token → 200
+            headers={"Authorization": "Bearer falsch"},
+        ).status_code == 403
+
+    def test_closed_with_token_correct(self, client, monkeypatch):
+        import domainradar.api as api_mod
+
+        monkeypatch.setattr(api_mod, "API_TOKEN", "geheim123")
         assert client.put(
             "/api/settings",
             json={"values": {"ollama_model": "x"}},
-            headers={"X-Admin-Token": "geheim123"},
+            headers={"Authorization": "Bearer geheim123"},
         ).status_code == 200
 
     def test_test_endpoint_also_protected(self, client, monkeypatch):
         import domainradar.api as api_mod
         import domainradar.config as cfg
 
-        monkeypatch.setattr(api_mod, "ADMIN_TOKEN", "geheim123")
+        monkeypatch.setattr(api_mod, "API_TOKEN", "geheim123")
         monkeypatch.setattr(
             cfg, "test_connection",
             lambda provider, settings: {"ok": True, "provider": provider, "message": "ok"},
@@ -384,15 +391,18 @@ class TestAdminToken:
         assert client.post(
             "/api/settings/test",
             json={"provider": "ollama"},
-            headers={"X-Admin-Token": "geheim123"},
+            headers={"Authorization": "Bearer geheim123"},
         ).status_code == 200
 
-    def test_read_stays_open_with_token(self, client, monkeypatch):
+    def test_reads_also_require_token(self, client, monkeypatch):
         import domainradar.api as api_mod
 
-        monkeypatch.setattr(api_mod, "ADMIN_TOKEN", "geheim123")
-        assert client.get("/api/settings").status_code == 200
-        assert client.get("/api/startups").status_code == 200
+        monkeypatch.setattr(api_mod, "API_TOKEN", "geheim123")
+        assert client.get("/api/settings").status_code == 401
+        assert client.get("/api/startups").status_code == 401
+        assert client.get(
+            "/api/settings", headers={"Authorization": "Bearer geheim123"}
+        ).status_code == 200
 
 
 class TestDaysBounds:
@@ -482,3 +492,51 @@ class TestTestEndpointSecretHandling:
         assert captured.get("openrouter_api_key") == "sk-or-DEEPSECRET", (
             "leeres Secret im Test-Payload hat den gespeicherten Key gelöscht"
         )
+
+
+class TestCheckEndpoint:
+    """POST /api/check – Direkt-Prüfung einzelner Domains."""
+
+    def test_invalid_domain_422(self, client):
+        # .com ist nicht erlaubt – darf weder DB-Eintrag noch Thread erzeugen
+        res = client.post("/api/check", json={"domain": "example.com"})
+        assert res.status_code == 422
+
+    def test_missing_payload_422(self, client):
+        res = client.post("/api/check", json={})
+        assert res.status_code == 422
+
+    def test_valid_domain_queued(self, client, monkeypatch):
+        import domainradar.classifier as classifier_mod
+        import domainradar.enricher as enricher_mod
+
+        monkeypatch.setattr(enricher_mod, "enrich_one", lambda db, domain: None)
+        monkeypatch.setattr(classifier_mod, "classify_one", lambda db, domain: None)
+
+        import threading as _threading
+
+        RealThread = _threading.Thread
+
+        class SyncCheckThread(RealThread):
+            """Nur Check-Threads synchron ausführen; alle anderen normal.
+
+            Sonst hängt der Hintergrund-Thread aus /api/check im Test nach
+            (pytest-homeassistant meldet "lingering thread").
+            """
+
+            def __init__(self, *args, **kwargs):
+                self._is_check = str(kwargs.get("name", "")).startswith("check-")
+                super().__init__(*args, **kwargs)
+
+            def start(self):
+                if self._is_check and self._target is not None:
+                    self._target()
+                else:
+                    super().start()
+
+        monkeypatch.setattr("threading.Thread", SyncCheckThread)
+        res = client.post("/api/check", json={"domain": "www.neu-marke.de"})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["ok"] is True
+        assert body["domain"] == "neu-marke.de"

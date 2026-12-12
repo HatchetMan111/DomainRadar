@@ -5,27 +5,20 @@ Folgt Certificate-Transparency-Logs inkrementell:
     get-sth  →  tree_size
       └─ wenn tree_size > gespeichert:  get-entries(start=gespeichert, end=tree_size-1)
             └─ SANs filtern, auf Basis-Domains reduzieren, einfügen
-                  └─ Fortschritt gebündelt fortschreiben
+                  └─ tree_size NACH erfolgreichem Commit fortschreiben
 
-Beim allerersten Kontakt mit einem Log wird der Fortschritt auf den aktuellen
-Head gesetzt (`collect_backfill_entries`, Default 0 = nur ab jetzt beobachten).
-Ohne das würde eine frische Installation versuchen, die komplette Geschichte
-eines Logs zu lesen – Milliarden Einträge. Das ist der wichtigste Schutz im
-ganzen Collector.
-
-Zwei weitere Entscheidungen, die den Betrieb erst tragbar machen:
-
-1. **Vorfilter**: Nur Einträge, deren Rohbytes `.de` enthalten, werden überhaupt
-   geparst. Ein Zertifikat ohne `.de`-Bytefolge kann keine `.de`-SAN enthalten.
-   Das spart ~99 % der DER-Parser-Arbeit.
-2. **Nur Treffer speichern**: Die `certs`-Tabelle bekommt nur Einträge, aus denen
-   eine `.de`-Domain hervorging. Alle Zertifikate zu speichern hieße bei
-   ~12 Mio. Cert/Tag mehrere GB pro Tag in die Datenbank zu schreiben – für
-   eine Information, die sonst nirgends gebraucht wird.
-
-Einzelne kaputte Einträge (ungültiges Base64, kaputte SAN-Extensions) werden
-übersprungen und gezählt, statt den ganzen Log zu sperren. Sonst würde ein
-einziger falscher Eintrag den Fortschritt für immer an derselben Stelle festhalten.
+Verbesserungen:
+- Batch-Insert: Zertifikate und Domains werden pro Chunk gesammelt und mit
+  je einem Aufruf geschrieben (statt eine Transaktion pro Cert).
+- Beim Erstkontakt mit einem Log wird am aktuellen Head eingestiegen
+  (`seed_at_head`, `collect_backfill_entries`) – sonst würde eine frische
+  Installation die komplette Log-Historie (Milliarden Einträge) einlesen.
+- `.de`-Vorfilter auf den Rohbytes: nur Einträge, die `.de` enthalten,
+  werden überhaupt geparst. Das spart ~99 % der DER-Parser-Arbeit.
+- Nur Treffer landen in der `certs`-Tabelle. Alle Zertifikate zu speichern
+  hieße bei ~12 Mio. Cert/Tag mehrere GB pro Tag zu schreiben.
+- Kaputte Einträge werden übersprungen statt den Log zu sperren – ein
+  einziger falscher Eintrag würde sonst den Fortschritt für immer blockieren.
 """
 
 from __future__ import annotations
@@ -45,18 +38,14 @@ from .domains import DomainFilter
 
 log = logging.getLogger("domainradar.collector")
 
-# Pro-Lauf-Zähler. Bewusst ein Modul-Dict statt Rückgabewert-Kette: so kann
-# `collect_log` einzeln getestet werden und die Statistik trotzdem stimmen.
 collector_stats = {"certs_read": 0, "certs_new": 0, "certs_with_sans": 0}
 
-# Schreibvorgänge bündeln: eine Transaktion pro Block statt pro Zertifikat.
-FLUSH_EVERY = 500
+# Chunk-Größe für Batch-Commits: alle N gelesenen Einträge committen
+COMMIT_CHUNK_SIZE = 500
 
 
 @dataclass
 class CollectResult:
-    """Ergebnis eines Sammellaufs – für Logs und Tests."""
-
     logs_seen: int = 0
     logs_failed: int = 0
     certs_read: int = 0
@@ -74,10 +63,9 @@ class CollectResult:
 
 
 def _cert_not_before(cert) -> str | None:
-    """not_before als ISO-String (UTC)."""
     try:
         nb = cert.not_valid_before_utc
-    except AttributeError:  # cryptography < 42
+    except AttributeError:
         nb = cert.not_valid_before
     return nb.replace(microsecond=0).isoformat()
 
@@ -85,7 +73,7 @@ def _cert_not_before(cert) -> str | None:
 def _cert_not_after(cert) -> str | None:
     try:
         na = cert.not_valid_after_utc
-    except AttributeError:  # cryptography < 42
+    except AttributeError:
         na = cert.not_valid_after
     return na.replace(microsecond=0).isoformat()
 
@@ -120,9 +108,7 @@ def collect_log(
             # beginnen – das würde Milliarden Einträge erneut einlesen.
             log.warning(
                 "%s: tree_size %d < gespeichert %d – Log schrumpft, überspringe",
-                log_name,
-                tree_size,
-                stored_size,
+                log_name, tree_size, stored_size,
             )
         else:
             log.debug("%s: keine neuen Einträge (%d)", log_name, tree_size)
@@ -131,29 +117,31 @@ def collect_log(
     start = stored_size
     log.info(
         "%s: %d → %d (%d neu)",
-        log_name,
-        stored_size,
-        tree_size,
-        tree_size - stored_size,
+        log_name, stored_size, tree_size, tree_size - stored_size,
     )
 
     read = 0
     with_sans = 0
-    new_domains = 0
-    inserted_certs = 0
+    result_certs_new = 0
+    domains_new = 0
     stamp = now_iso()
 
-    cert_rows: list[tuple] = []
-    domain_rows: list[dict] = []
+    # Batch-Puffer: Zertifikate und Domains sammeln, periodisch committen
+    cert_batch: list[tuple] = []
+    domain_batch: list[dict] = []
 
-    def flush() -> None:
-        nonlocal new_domains, inserted_certs
-        if cert_rows:
-            inserted_certs += db.record_certs(log_id, list(cert_rows))
-            cert_rows.clear()
-        if domain_rows:
-            new_domains += db.insert_domains(list(domain_rows))
-            domain_rows.clear()
+    def flush_batches() -> tuple[int, int]:
+        """Gesammelte Batches in die DB schreiben. Rückgabe: (certs_new, domains_new)."""
+        nonlocal cert_batch, domain_batch
+        c_new = 0
+        d_new = 0
+        if cert_batch:
+            c_new = db.record_certs(log_id, cert_batch)
+            cert_batch = []
+        if domain_batch:
+            d_new = db.insert_domains(domain_batch)
+            domain_batch = []
+        return c_new, d_new
 
     try:
         for entry in client.iter_entries(start, tree_size):
@@ -162,13 +150,15 @@ def collect_log(
 
             try:
                 raw = base64.b64decode(entry.get("extra_data", ""))
-            except Exception as exc:  # noqa: BLE001 – kaputter Eintrag
+            except Exception as exc:  # noqa: BLE001 – kaputter Eintrag darf den Log nicht sperren
                 log.warning("%s Index %d: ungültiges Base64 (%s)", log_name, cert_index, exc)
+                if max_entries and read >= max_entries:
+                    break
                 continue
 
             # Vorfilter: ohne ".de"-Bytefolge kann keine .de-SAN enthalten sein.
             if b".de" not in raw.lower():
-                if max_entries is not None and read >= max_entries:
+                if max_entries and read >= max_entries:
                     break
                 continue
 
@@ -191,8 +181,10 @@ def collect_log(
                             not_after = _cert_not_after(cert)
                         except Exception:  # noqa: BLE001
                             pass
-            except Exception as exc:  # noqa: BLE001 – Parser darf einen Eintrag nicht sperren
+            except Exception as exc:  # noqa: BLE001
                 log.warning("%s Index %d: Parse-Fehler (%s)", log_name, cert_index, exc)
+                if max_entries and read >= max_entries:
+                    break
                 continue
 
             if names:
@@ -200,41 +192,52 @@ def collect_log(
 
             bases = domain_filter.accept_many(names)
             if bases:
-                cert_rows.append(
+                # Nur Treffer speichern – sonst waechst certs um Millionen Zeilen/Tag
+                cert_batch.append(
                     (log_id, cert_index, not_before, not_after, json.dumps(names), stamp)
                 )
                 for b in sorted(bases):
-                    domain_rows.append(
+                    domain_batch.append(
                         {
                             "domain": b,
                             "cert_index": cert_index,
                             "log_name": log_name,
-                            # Zertifikatszeit ist der ehrlichste Näherungswert
-                            # für first_seen; Fallback ist die Lesezeit.
+                            # Zertifikatszeit als ehrlichste Näherung für first_seen
                             "first_seen": not_before or stamp,
                         }
                     )
 
-            if read % FLUSH_EVERY == 0:
-                flush()
-            if max_entries is not None and read >= max_entries:
+            # Periodisch committen (alle COMMIT_CHUNK_SIZE Einträge)
+            if read % COMMIT_CHUNK_SIZE == 0:
+                c, d = flush_batches()
+                result_certs_new += c
+                domains_new += d
+
+            if max_entries and read >= max_entries:
                 log.info("%s: Limit von %d Einträgen erreicht", log_name, max_entries)
                 break
             if sleep_between_pages and read % ctlog.PAGE_SIZE == 0:
                 time.sleep(sleep_between_pages)
 
+        # Restliche Batches flushen
+        c, d = flush_batches()
+        result_certs_new += c
+        domains_new += d
+
     except ctlog.CTLogError as exc:
-        flush()
-        db.set_log_progress(log_name, start + read, error=str(exc))
+        # Vor dem Fehlschlag: bereits gelesene Batches sichern
+        c, d = flush_batches()
+        result_certs_new += c
+        domains_new += d
+        db.set_log_progress(log_name, stored_size + read, error=str(exc))
         raise
 
-    flush()
-    # Fortschritt erst nach erfolgreichem Schreiben fortschreiben.
+    # Fortschritt nach erfolgreichem Commit schreiben
     db.set_log_progress(log_name, start + read)
     collector_stats["certs_read"] += read
-    collector_stats["certs_new"] += inserted_certs
+    collector_stats["certs_new"] += result_certs_new
     collector_stats["certs_with_sans"] += with_sans
-    return read, new_domains
+    return read, domains_new
 
 
 def seed_at_head(db: Database, log_name: str, base_url: str, backfill_entries: int) -> bool:
@@ -302,7 +305,7 @@ def run_once(
             result.logs_failed += 1
             result.errors.append(f"{name}: {exc}")
             log.error("%s fehlgeschlagen: %s", name, exc)
-        except Exception as exc:  # noqa: BLE001 – ein Log darf den Lauf nicht killen
+        except Exception as exc:  # noqa: BLE001
             result.logs_failed += 1
             result.errors.append(f"{name}: {type(exc).__name__}: {exc}")
             log.exception("%s: unerwarteter Fehler", name)
@@ -340,11 +343,7 @@ def main(argv: list[str] | None = None) -> int:
 
     db = Database(args.db)
     try:
-        result = run_once(
-            db,
-            only=args.only,
-            max_entries=args.max_entries,
-        )
+        result = run_once(db, only=args.only, max_entries=args.max_entries)
     finally:
         db.close()
 
