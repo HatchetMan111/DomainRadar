@@ -103,7 +103,7 @@ bash -c "$(wget -qLO - .../install/domainradar.sh)" -- --debug
 
 ### Einstellungsseite (empfohlen)
 
-In der Oberfläche oben auf **Einstellungen**. 14 Felder in drei Gruppen:
+In der Oberfläche oben auf **Einstellungen**. 15 Felder in drei Gruppen:
 
 | Gruppe | Inhalt |
 |---|---|
@@ -238,16 +238,16 @@ vorher sichern, wenn die Beobachtungen gebraucht werden.
 ```bash
 bash harness/run.sh          # 26 Prüfungen: Pipeline, API, Reboot
 bash harness/installer-mock.sh  # 11 Prüfungen: Installer ohne Proxmox
-PYTHONPATH=src python3 -m pytest test/ -q   # 171 Unit-Tests
+PYTHONPATH=src python3 -m pytest test/ -q   # 222 Unit-Tests
 ```
 
 ### Was tatsächlich geprüft wurde
 
 | Prüfung | Ergebnis |
 |---|---|
-| Unit-Tests | **171 grün** (ctlog, collector, enricher, classifier, config, api) |
+| Unit-Tests | **222 grün** (ctlog, collector, enricher, classifier, config, api, db) |
 | `harness/run.sh` | **26/26** – inkl. Pipeline gegen echte CT-Logs und Reboot-Nachweis |
-| `harness/installer-mock.sh` | **11/11** – mit `pct`/`pvesh`/`pveam`-Attrappen |
+| `harness/installer-mock.sh` | **13/13** – mit `pct`/`pvesh`/`pveam`-Attrappen |
 | `bash -n` + `shellcheck -S warning` | sauber, beide Skripte |
 | Frontend-Build aus frischem Tarball | `npm ci` + `npm run build` → 154 KB JS / 50 KB gzip |
 | `requirements.txt` in frischem venv | fastapi 0.115.6, uvicorn 0.32.1, cryptography 44.0.0 |
@@ -278,6 +278,11 @@ Das ist keine Formsache, sondern der Kern der Anwendung:
 - **API-Keys bleiben lokal.** Keys werden in der Datenbank gespeichert und maskiert
   an die Oberfläche ausgeliefert (`sk-or-…` → `sk**************t999`). Ein leer
   gelassenes Feld beim Speichern lässt den bestehenden Wert unverändert.
+- **Schreibzugriff optional absichern.** Mit `DOMAINRADAR_ADMIN_TOKEN` in der
+  `.env` verlangen `PUT /api/settings` und `POST /api/settings/test` den Header
+  `X-Admin-Token` (auf der Einstellungsseite eintragbar). Ohne Token bleibt der
+  bisherige LAN-offene Betrieb – empfohlen ist das Token, sobald weitere Personen
+  ins Netz kommen.
 - **Datensparsamkeit.** Von Impressumsdaten wird nur Firmenname und Rechtsform
   gespeichert. Adresse, Telefon und E-Mail werden **nicht** erfasst.
 - **Alles lokal.** Keine Weitergabe an Dritte, keine Cloud, keine Telemetrie.

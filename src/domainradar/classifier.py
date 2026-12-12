@@ -217,7 +217,10 @@ def parse_llm_response(raw: str) -> dict[str, Any]:
         text = text[start : end + 1]
 
     data = json.loads(text)
-    if "results" in data and isinstance(data["results"], list):
+    if isinstance(data, list):
+        # Einzelnes Ergebnis als Liste statt Objekt
+        return {"results": data}
+    if isinstance(data, dict) and isinstance(data.get("results"), list):
         return data
     return {"results": [data]}
 
@@ -241,7 +244,11 @@ def normalize_result(item: dict[str, Any], domain: str) -> dict[str, Any]:
     sells = item.get("sells_own_product")
     if isinstance(sells, str):
         sells = sells.strip().lower() in ("true", "ja", "yes", "1")
-    elif not isinstance(sells, bool):
+    elif isinstance(sells, bool):
+        pass
+    elif isinstance(sells, (int, float)):
+        sells = bool(sells)
+    else:
         sells = False
 
     return {
@@ -469,12 +476,16 @@ def run_once(
             row = db.get_domain(domain)
             if row is None:
                 continue
+            cached = db.get_cached_page(domain) or ""
             items.append(
                 {
                     "domain": domain,
                     "title": row["title"] or "",
                     "description": row["meta_description"] or "",
-                    "text": (row["meta_description"] or "") + " " + (row["title"] or ""),
+                    # Echter Seitentext aus dem Cache, wenn vorhanden.
+                    # Früher standen hier nur Titel+Meta – die Klassifikation
+                    # hat also nie den eigentlichen Inhalt gesehen.
+                    "text": cached or ((row["meta_description"] or "") + " " + (row["title"] or "")),
                 }
             )
         if not items:
@@ -523,7 +534,8 @@ def main(argv: list[str] | None = None) -> int:
         "--db",
         default=os.environ.get("DOMAINRADAR_DB", "/opt/domainradar/data/domainradar.db"),
     )
-    ap.add_argument("--batch-size", type=int, default=10)
+    ap.add_argument("--batch-size", type=int, default=None,
+                    help="Domains pro LLM-Aufruf (Standard: Konfiguration)")
     ap.add_argument("--verbose", "-v", action="store_true")
     args = ap.parse_args(argv)
 

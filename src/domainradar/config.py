@@ -38,6 +38,7 @@ DEFAULTS: dict[str, Any] = {
     "openrouter_api_key": "",
     # Erfassung
     "collect_max_entries": 0,       # 0 = unbegrenzt (nur für Tests sinnvoll)
+    "collect_backfill_entries": 0,  # 0 = bei Erstkontakt am aktuellen Head starten
     "enrich_batch": 100,
     "enrich_timeout": 10,
     "respect_robots": 1,
@@ -53,8 +54,8 @@ SECRET_KEYS = frozenset({"openrouter_api_key"})
 
 # Felder mit anderem Datentyp als String
 INT_KEYS = frozenset(
-    {"collect_max_entries", "enrich_batch", "enrich_timeout", "classify_batch",
-     "changes_limit"}
+    {"collect_max_entries", "collect_backfill_entries", "enrich_batch",
+     "enrich_timeout", "classify_batch", "changes_limit"}
 )
 FLOAT_KEYS = frozenset({"llm_escalate_below"})
 BOOL_KEYS = frozenset({"respect_robots"})
@@ -101,6 +102,11 @@ FIELD_META: dict[str, dict[str, str]] = {
         "hint": "0 = unbegrenzt. Nur für Tests sinnvoll begrenzen.",
         "group": "Erfassung",
     },
+    "collect_backfill_entries": {
+        "label": "Einlesetiefe beim Erstkontakt",
+        "hint": "0 = nur ab jetzt beobachten. Höher = so viele letzte Einträge pro Log nachträglich lesen (kann Stunden dauern).",
+        "group": "Erfassung",
+    },
     "enrich_batch": {
         "label": "Domains pro Durchgang",
         "hint": "Wie viele neue Domains pro Lauf abgerufen werden.",
@@ -144,9 +150,11 @@ _FALSE = ("0", "false", "nein", "no", "off")
 def _coerce(key: str, raw: Any) -> Any:
     """Rohwert in den deklarierten Typ zwingen, mit Fallback auf den Default."""
     default = DEFAULTS.get(key)
-    if isinstance(raw, bool):
-        return raw
+    # BOOL_KEYS zuerst: ein JSON-bool muss zu 1/0 werden, nicht zu True/False
+    # bleiben – die Oberfläche und die SQL-Filter erwarten 1/0.
     if key in BOOL_KEYS:
+        if isinstance(raw, bool):
+            return 1 if raw else 0
         if isinstance(raw, str):
             low = raw.strip().lower()
             if low in _TRUE:
@@ -157,6 +165,9 @@ def _coerce(key: str, raw: Any) -> Any:
             return 1 if int(raw) else 0
         except (TypeError, ValueError):
             return default
+    if isinstance(raw, bool):
+        # bool als Zahl (1.0/0.0) behandeln statt als String "True"
+        return int(raw)
     if key in INT_KEYS:
         try:
             return int(float(raw))

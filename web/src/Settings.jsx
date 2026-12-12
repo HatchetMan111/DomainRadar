@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { api, getAdminToken, setAdminToken } from "./api.js";
 
 // Einstellungsseite. Bewusst ohne Passwort-Feld-Verhalten: der API-Key wird
 // maskiert angezeigt und muss zum Ändern neu eingegeben werden. So landet er
@@ -11,13 +12,12 @@ export default function Settings({ onSaved }) {
   const [msg, setMsg] = useState(null);
   const [testing, setTesting] = useState("");
   const [testResult, setTestResult] = useState({});
+  const [adminToken, setAdminTokenState] = useState(() => getAdminToken());
 
   const load = async () => {
     setLoading(true);
     try {
-      const resp = await fetch("/api/settings");
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const body = await resp.json();
+      const body = await api.settings();
       setData(body);
       // Nur nicht-geheime Felder vorbelegen; Geheimnisse bleiben leer.
       const next = {};
@@ -41,13 +41,7 @@ export default function Settings({ onSaved }) {
     setSaving(true);
     setMsg(null);
     try {
-      const resp = await fetch("/api/settings", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ values: draft }),
-      });
-      const body = await resp.json();
-      if (!resp.ok) throw new Error(body.detail || `HTTP ${resp.status}`);
+      const body = await api.saveSettings(draft);
       setMsg({
         kind: "ok",
         text:
@@ -81,14 +75,12 @@ export default function Settings({ onSaved }) {
           : {
               openrouter_base_url: draft.openrouter_base_url,
               openrouter_model: draft.openrouter_model,
-              openrouter_api_key: draft.openrouter_api_key,
+              // Leeres Feld = gespeicherten Key verwenden, nicht löschen
+              ...(draft.openrouter_api_key
+                ? { openrouter_api_key: draft.openrouter_api_key }
+                : {}),
             };
-      const resp = await fetch("/api/settings/test", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider, values: relevant }),
-      });
-      const body = await resp.json();
+      const body = await api.testProvider(provider, relevant);
       setTestResult((r) => ({ ...r, [provider]: body }));
     } catch (e) {
       setTestResult((r) => ({
@@ -117,9 +109,24 @@ export default function Settings({ onSaved }) {
             Lauf der Zeitpläne.
           </p>
         </div>
-        <button className="primary" onClick={save} disabled={saving}>
-          {saving ? "Speichert …" : "Speichern"}
-        </button>
+        <div className="settings-actions">
+          <label className="token-field">
+            Admin-Token
+            <input
+              type="password"
+              autoComplete="off"
+              placeholder="nur nötig, wenn serverseitig gesetzt"
+              value={adminToken}
+              onChange={(e) => {
+                setAdminTokenState(e.target.value);
+                setAdminToken(e.target.value);
+              }}
+            />
+          </label>
+          <button className="primary" onClick={save} disabled={saving}>
+            {saving ? "Speichert …" : "Speichern"}
+          </button>
+        </div>
       </div>
 
       {msg ? (

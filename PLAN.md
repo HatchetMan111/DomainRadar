@@ -577,7 +577,7 @@ braucht einen `pct exec` + Neustart. Die Oberfläche ist der bequeme Weg, also
 darf sie auch gewinnen. Die Datei bleibt als Notausgang für alles, was man
 vor der ersten Anmeldung braucht.
 
-**14 Felder:**
+**15 Felder:**
 
 | Gruppe | Felder |
 |---|---|
@@ -639,7 +639,7 @@ Der dritte ist der lehrreichste: `set -Eeuo pipefail` plus Pipeline heißt, dass
 
 | Prüfung | Ergebnis |
 |---|---|
-| Unit-Tests | 171 |
+| Unit-Tests | 222 |
 | `harness/run.sh` | 26/26 (Pipeline, API, Reboot-Nachweis) |
 | `harness/installer-mock.sh` | 13/13 (mit pct/pvesh/pveam-Attrappen) |
 | Installer aus dem Repo-Tarball, voller Durchlauf | Exit 0, alle Verifikationen grün |
@@ -649,3 +649,37 @@ Der dritte ist der lehrreichste: `set -Eeuo pipefail` plus Pipeline heißt, dass
 
 **Was fehlt:** der Lauf auf echter Proxmox-Hardware. `pct create`, `pveam`,
 Netzwerk-Setup und der Container-Start sind nur gegen Attrappen geprüft.
+
+## 16. Komplett-Review (2026-12-12)
+
+Durchlauf über Backend, Frontend, Installer und systemd. Gefunden und behoben:
+
+**Backend**
+| Befund | Fix |
+|---|---|
+| `conn.cancel()` existiert nicht (Python 3.10) – verdeckte echte Fehler | `rollback()` |
+| Tote Domains blockierten die Enricher-Warteschlange; Fehler wurden endlos wiederholt | `fetched_at`-basierte Wiederholung nach 1 Tag |
+| Lead-Score in README versprochen, nie gebaut | SQL-Score, `lead_score`-Spalte, Sortierung |
+| Settings für Batch-Größen wirkungslos (CLI-Defaults stachen sie) | CLI-Default `None` → Konfiguration |
+| `respect_robots` war ein totes Setting | robots.txt-Parser (spezifischste Gruppe gewinnt) |
+| Klassifikation sah nur Titel+Meta | Seitentext-Auszug aus dem Cache |
+| Frische Installation las Log-Historie ab Index 0 | Erstkontakt startet am Head (`collect_backfill_entries`) |
+| Alle Zertifikate wurden gespeichert (~GB/Tag) | Nur `.de`-Treffer, plus `.de`-Byte-Vorfilter |
+| Ein kaputter Eintrag konnte einen Log ewig sperren | Eintrag wird übersprungen und gezählt |
+| Teil-Chunks rissen Lücken in den Index | Fortschreibung um gelieferte Anzahl |
+| SPA-Fallback schluckte `/api/*` mit 200 | 404 für API-Pfade, Traversal-Schutz |
+| CSV-Export per String-Verkettung (Formel-Injection) | csv-Modul + Schutzpräfix |
+| Einstellungs-Test löschte gespeicherten Key | Leere Secrets werden nie überschrieben |
+| Oneshot-Timer ohne Start-Timeout (90 s wären zu wenig) | `TimeoutStartSec=infinity` |
+| `spike.py`: Blöcke >1000 schlugen fehl, `--json` unerreichbar | Seitenweises Lesen, echtes Flag |
+
+**Frontend**
+- Gesamtzahl + Pagination ("Mehr laden") statt stiller 200er-Kappe
+- Race-Guard gegen veraltete Antworten; Detailansicht mit Ladezustand
+- Leads standardmäßig nach Score; Score-Spalte in der Tabelle
+- Domain-Button (Tastatur), Escape schließt Detail, sichtbarer Fokus
+- Tabelle in Scroll-Hülle (mobil), lange Domains umbrechen
+
+**Ergebnis:** 222 Unit-Tests, Harness 26/26, Installer-Mock 13/13,
+Frontend-Build grün, Oberfläche im Browser geprüft (Einstellungen,
+Leads mit Score, Detail, Escape, Mobilansicht ohne Seiten-Überlauf).

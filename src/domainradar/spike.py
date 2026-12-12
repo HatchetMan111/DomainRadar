@@ -12,7 +12,7 @@ eine belastbare Zahl.
 Aufruf:
     python3 -m domainradar.spike --certs 2000 --blocks 5
 
-Ausgabe ist bewusst knapp: eine Tabelle, keine JSON-Hoch whom.
+Ausgabe ist bewusst knapp: eine Tabelle, auf Wunsch JSON.
 """
 
 from __future__ import annotations
@@ -21,20 +21,10 @@ import argparse
 import json
 import sys
 import time
-import urllib.request
 
 from . import ctlog
-from .ctlog import CTLog, STH, der_certificates, sans_from_cert
+from .ctlog import CTLog, der_certificates, sans_from_cert
 from .domains import DomainFilter
-
-USER_AGENT = "DomainRadar/0.1 (+phase0 spike)"
-
-
-def _get_json(url: str, timeout: int = 45) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read())
-
 
 def sample_log(
     name: str,
@@ -61,8 +51,15 @@ def sample_log(
         frac = (i + 1) / (blocks + 1)
         block_end = int(end * frac)
         block_start = max(0, block_end - per_block + 1)
+        # get_entries erlaubt max. 1000 Einträge pro Aufruf – größere
+        # Blöcke (z. B. --certs 2000) müssen seitenweise gelesen werden.
+        entries = []
         try:
-            entries = client.get_entries(block_start, block_end)
+            page_start = block_start
+            while page_start <= block_end:
+                page_end = min(page_start + ctlog.PAGE_SIZE - 1, block_end)
+                entries.extend(client.get_entries(page_start, page_end))
+                page_start = page_end + 1
         except ctlog.CTLogError as exc:
             errors.append(f"Block {i}: {exc}")
             continue
@@ -106,6 +103,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Komma-getrennte Log-Namen (Kurzform erlaubt)",
     )
     ap.add_argument("--all", action="store_true", help="Alle bekannten Logs messen")
+    ap.add_argument("--json", action="store_true", help="Zusätzlich JSON ausgeben")
     args = ap.parse_args(argv)
 
     known = dict(ctlog.DEFAULT_LOGS)
@@ -179,10 +177,11 @@ def main(argv: list[str] | None = None) -> int:
             f"  realistisch als Basis-Domains: ~{per_log * len(rows) / 3:,.0f}/Tag "
             f"über {len(rows)} Logs (grobe Hausnummer)"
         )
-    print("Beispielfund: siehe 'sample_bases' in der JSON-Ausgabe (--json)")
-
-    if "--json" in (argv or sys.argv[1:]):
+    if args.json:
+        print()
         print(json.dumps(rows, indent=2, ensure_ascii=False))
+    else:
+        print("Beispiel-Basen: mit --json ausgeben (Feld 'sample_bases')")
 
     return 0
 

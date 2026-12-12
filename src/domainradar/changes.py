@@ -37,8 +37,20 @@ def classify_change(text: str) -> str | None:
     return "page"
 
 
-def run_once(db: Database, *, limit: int = 300, verbose: bool = False) -> dict:
-    """Alle Domains mit Hash einmal neu lesen und vergleichen."""
+def run_once(
+    db: Database, *, limit: int | None = None, verbose: bool = False
+) -> dict:
+    """Alle Domains mit Hash einmal neu lesen und vergleichen.
+
+    Ohne `limit` gilt `changes_limit` aus der Konfiguration.
+    """
+    from . import config
+
+    settings = config.load(db)
+    if limit is None:
+        limit = int(settings.get("changes_limit", 300) or 300)
+    timeout = int(settings.get("enrich_timeout", 10) or 10)
+    respect_robots = int(settings.get("respect_robots", 1) or 0) == 1
     rows = db.conn.execute(
         """SELECT domain, page_hash FROM domains
             WHERE page_hash IS NOT NULL AND is_parked = 0
@@ -52,15 +64,19 @@ def run_once(db: Database, *, limit: int = 300, verbose: bool = False) -> dict:
     for row in rows:
         domain = row["domain"]
         stats["checked"] += 1
-        res = fetch_domain(domain)
+        res = fetch_domain(
+            domain, timeout=timeout, respect_robots=respect_robots
+        )
         if not res.ok:
             stats["failed"] += 1
             continue
         if res.page_hash == row["page_hash"]:
             continue
 
-        kind = classify_change(res.title + " " + res.meta_description)
+        kind = classify_change(res.text or (res.title + " " + res.meta_description))
         db.add_change(domain, kind, f"page_hash {row['page_hash'][:8]} → {res.page_hash[:8]}")
+        if res.text:
+            db.cache_page(domain, res.text)
         db.update_fetch(
             domain,
             page_hash=res.page_hash,
@@ -89,7 +105,8 @@ def main(argv: list[str] | None = None) -> int:
         "--db",
         default=os.environ.get("DOMAINRADAR_DB", "/opt/domainradar/data/domainradar.db"),
     )
-    ap.add_argument("--limit", type=int, default=300)
+    ap.add_argument("--limit", type=int, default=None,
+                    help="Domains pro Lauf (Standard: Konfiguration)")
     ap.add_argument("--verbose", "-v", action="store_true")
     args = ap.parse_args(argv)
 

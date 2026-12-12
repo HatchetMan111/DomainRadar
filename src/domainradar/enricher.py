@@ -110,6 +110,7 @@ class FetchResult:
     links_impressum: bool = False
     hints: dict[str, bool] = None  # type: ignore[assignment]
     error: str = ""
+    text: str = ""
 
     def __post_init__(self):
         if self.hints is None:
@@ -192,15 +193,95 @@ def _fetch_once(url: str, timeout: int = TIMEOUT) -> tuple[int, str, str]:
         raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
 
 
+# ---------------------------------------------------------------- robots.txt
+
+# Ergebnis-Cache pro Prozess: eine robots.txt pro Domain und Lauf reicht.
+_ROBOTS_CACHE: dict[str, bool] = {}
+
+
+def _robots_blocks_root(robots_text: str) -> bool:
+    """True, wenn die robots.txt den Wurzelpfad für uns (oder alle) sperrt.
+
+    Bewusst einfach: Gruppen werden ausgewertet, Disallow-Pfade gegen "/"
+    geprüft. Wildcard-Muster in Pfaden werden nicht ausgewertet – für einen
+    Wurzel-Abruf (`GET /`) sind nur Disallow-Werte relevant, die genau "/"
+    oder "/*" lauten. Lieber eine Seite zu viel lesen als eine zu wenig,
+    aber die offensichtlichen Totalverbote werden respektiert.
+    """
+    if not robots_text:
+        return False
+
+    groups: list[tuple[list[str], list[str]]] = []
+    agents: list[str] = []
+    disallows: list[str] = []
+    seen_rule = False
+
+    for raw_line in robots_text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line or ":" not in line:
+            continue
+        field, _, value = line.partition(":")
+        field = field.strip().lower()
+        value = value.strip()
+        if field == "user-agent":
+            if seen_rule:
+                groups.append((agents, disallows))
+                agents, disallows, seen_rule = [], [], False
+            agents.append(value.lower())
+        elif field == "disallow":
+            seen_rule = True
+            disallows.append(value)
+        elif field == "allow":
+            seen_rule = True
+
+    groups.append((agents, disallows))
+
+    # Spezifischste Gruppe gewinnt: eine Gruppe für unseren Agenten schlägt
+    # die "*"‑Gruppe. Innerhalb der gewählten Klasse genügt ein Treffer.
+    specific = [g for g in groups if any("domainradar" in a for a in g[0])]
+    starred = [g for g in groups if "*" in g[0]]
+    for group_agents, group_disallows in (specific or starred):
+        if any(p in ("/", "/*") for p in group_disallows):
+            return True
+    return False
+
+
+def _is_disallowed_by_robots(domain: str, *, timeout: int = TIMEOUT) -> bool:
+    """robots.txt laden (https, dann http) und prüfen, ob "/" gesperrt ist."""
+    if domain in _ROBOTS_CACHE:
+        return _ROBOTS_CACHE[domain]
+
+    blocked = False
+    for scheme in ("https", "http"):
+        try:
+            _, _, body = _fetch_once(f"{scheme}://{domain}/robots.txt", timeout=timeout)
+        except RuntimeError:
+            continue
+        blocked = _robots_blocks_root(body)
+        break
+    _ROBOTS_CACHE[domain] = blocked
+    return blocked
+
+
 def fetch_domain(
-    domain: str, *, try_https: bool = True, timeout: int = TIMEOUT
+    domain: str,
+    *,
+    try_https: bool = True,
+    timeout: int = TIMEOUT,
+    respect_robots: bool = True,
 ) -> FetchResult:
     """Eine Domain lesen und auswerten.
 
     `timeout` kommt aus der Konfiguration, damit die Einstellungsseite das
-    Zeitlimit pro Abruf steuern kann.
+    Zeitlimit pro Abruf steuern kann. `respect_robots` prüft vorab die
+    robots.txt – ein Research-Bot, der das ignoriert, schadet dem Ruf der
+    eigenen Instanz und sammelt keine besseren Daten.
     """
     result = FetchResult(domain=domain, ok=False)
+
+    if respect_robots and _is_disallowed_by_robots(domain, timeout=timeout):
+        result.error = "robots.txt verbietet den Zugriff"
+        return result
 
     scheme = "https" if try_https else "http"
     url = f"{scheme}://{domain}/"
@@ -209,7 +290,9 @@ def fetch_domain(
     except RuntimeError as exc:
         # Einmal http versuchen, falls https scheitert (oder umgekehrt)
         if try_https:
-            return fetch_domain(domain, try_https=False)
+            return fetch_domain(
+                domain, try_https=False, timeout=timeout, respect_robots=respect_robots
+            )
         result.error = str(exc)
         return result
 
@@ -249,6 +332,9 @@ def fetch_domain(
     lang_match = _LANG_RE.search(body)
     result.lang = (lang_match.group(1)[:20] if lang_match else "").lower()
     result.text_len = text_len
+    # Auszug für die Klassifikation behalten. Der volle Text kann 100 KB+
+    # groß sein; für die Einordnung reichen die ersten Zeichen.
+    result.text = text[:8000]
     result.page_hash = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
     result.links_impressum = bool(IMPRESSUM_HINTS.search(html_lower))
     result.hints = {
@@ -260,10 +346,14 @@ def fetch_domain(
 
 
 def enrich_one(
-    db: Database, domain: str, *, timeout: int = TIMEOUT
+    db: Database,
+    domain: str,
+    *,
+    timeout: int = TIMEOUT,
+    respect_robots: bool = True,
 ) -> FetchResult:
     """Eine Domain holen und in die DB schreiben."""
-    result = fetch_domain(domain, timeout=timeout)
+    result = fetch_domain(domain, timeout=timeout, respect_robots=respect_robots)
     if result.ok:
         db.update_fetch(
             domain,
@@ -277,6 +367,10 @@ def enrich_one(
             text_len=result.text_len,
             fetch_error=None,
         )
+        # Seitentext für die Klassifikation behalten – Titel und Meta allein
+        # sind dafür zu dünn.
+        if result.text and not result.is_parked:
+            db.cache_page(domain, result.text)
     else:
         db.update_fetch(domain, fetch_error=result.error, http_status=result.http_status)
     return result
@@ -298,11 +392,12 @@ def run_once(
     if limit is None:
         limit = int(settings.get("enrich_batch", 100) or 100)
     timeout = int(settings.get("enrich_timeout", 10) or 10)
+    respect_robots = int(settings.get("respect_robots", 1) or 0) == 1
     domains = db.domains_without_fetch(limit=limit)
     stats = {"attempted": 0, "ok": 0, "parked": 0, "failed": 0}
     for domain in domains:
         stats["attempted"] += 1
-        res = enrich_one(db, domain, timeout=timeout)
+        res = enrich_one(db, domain, timeout=timeout, respect_robots=respect_robots)
         if res.ok and res.is_parked:
             stats["parked"] += 1
         elif res.ok:
@@ -330,7 +425,8 @@ def main(argv: list[str] | None = None) -> int:
         "--db",
         default=os.environ.get("DOMAINRADAR_DB", "/opt/domainradar/data/domainradar.db"),
     )
-    ap.add_argument("--limit", type=int, default=100)
+    ap.add_argument("--limit", type=int, default=None,
+                    help="Domains pro Lauf (Standard: enrich_batch aus der Konfiguration)")
     ap.add_argument("--verbose", "-v", action="store_true")
     args = ap.parse_args(argv)
 

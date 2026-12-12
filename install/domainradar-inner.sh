@@ -45,7 +45,14 @@ fi
 msg_info "App-Dateien nach $APP_DIR"
 mkdir -p "$APP_DIR"/{src,web,data}
 cp -r /root/domainradar-src/. "$APP_DIR"/
-rm -rf "$APP_DIR"/.env
+
+# Bestehende Secrets erhalten: ein Update darf einen in der .env hinterlegten
+# OPENROUTER_API_KEY nicht stillschweigend loeschen. Die .env wird unten neu
+# geschrieben, deshalb den Wert vorher auslesen.
+EXISTING_OPENROUTER_KEY=""
+if [ -f "$APP_DIR/.env" ]; then
+  EXISTING_OPENROUTER_KEY="$(grep -E '^OPENROUTER_API_KEY=' "$APP_DIR/.env" 2>/dev/null | tail -1 | cut -d= -f2- || true)"
+fi
 
 msg_info "Python-Umgebung"
 python3 -m venv "$APP_DIR/venv"
@@ -69,7 +76,7 @@ LLM_CHAIN=${LLM_CHAIN:-ollama,openrouter}
 OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://127.0.0.1:11434/v1}
 OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:3b}
 OPENROUTER_MODEL=${OPENROUTER_MODEL:-deepseek/deepseek-chat}
-OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-$EXISTING_OPENROUTER_KEY}
 EOF
 chmod 600 "$APP_DIR/.env"
 

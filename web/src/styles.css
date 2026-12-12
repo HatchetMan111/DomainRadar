@@ -586,3 +586,105 @@ button.ghost:disabled {
     grid-column: 1;
   }
 }
+
+/* ---------- Nachbesserungen Review ---------- */
+
+/* Tabelle in eine Scroll-Hülle legen: auf kleinen Bildschirmen lesbar,
+   statt Spalten zu quetschen oder abzuschneiden. */
+.table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.table-wrap .table {
+  border: 0;
+  border-radius: 0;
+  min-width: 640px;
+}
+
+td.domain {
+  overflow-wrap: anywhere;
+}
+
+.domain-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.domain-btn:hover {
+  text-decoration: underline;
+}
+
+.detail-head h2 {
+  overflow-wrap: anywhere;
+}
+
+.more-row {
+  display: flex;
+  justify-content: center;
+  margin-top: 16px;
+}
+
+.linklike {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 0;
+}
+
+.settings-actions {
+  display: flex;
+  align-items: flex-end;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.token-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.token-field input {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--text);
+  border-radius: 7px;
+  padding: 8px 11px;
+  font-size: 13px;
+  min-width: 240px;
+}
+
+.token-field input:focus {
+  outline: 2px solid var(--accent-dim);
+  outline-offset: 1px;
+}
+
+/* Sichtbarer Fokus für Tastaturnavigation */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.tab:focus-visible,
+.domain-btn:focus-visible {
+  outline-offset: 1px;
+}

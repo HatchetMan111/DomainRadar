@@ -1,11 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import DomainTable from "./DomainTable.jsx";
 import DomainDetail from "./DomainDetail.jsx";
 import Settings from "./Settings.jsx";
 
+const PAGE_SIZE = 200;
+
 export default function App() {
-  const [page, setPage] = useState("radar");
+  // Direkter Einstieg auf /settings (z. B. Lesezeichen) respektieren
+  const [page, setPage] = useState(() =>
+    window.location.pathname.startsWith("/settings") ? "settings" : "radar"
+  );
   const [view, setView] = useState("market");
   const [rows, setRows] = useState([]);
   const [stats, setStats] = useState(null);
@@ -16,6 +21,8 @@ export default function App() {
   const [category, setCategory] = useState("");
   const [sort, setSort] = useState("newest");
   const [detail, setDetail] = useState(null);
+  const [total, setTotal] = useState(0);
+  const requestSeq = useRef(0);
 
   useEffect(() => {
     api
@@ -28,25 +35,42 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const res = await api.startups({
-        view,
-        q: q || undefined,
-        category: category || undefined,
-        sort,
-        limit: 200,
-      });
-      setRows(res.hits || []);
-    } catch (e) {
-      setError(e.message);
-      setRows([]);
-    } finally {
-      setLoading(false);
-    }
-  }, [view, q, category, sort]);
+  const load = useCallback(
+    async (append = false) => {
+      // Anfrage-Zähler gegen veraltete Antworten: schnelles Tippen erzeugt
+      // mehrere Aufrufe, und eine langsame alte Antwort darf die neue nicht
+      // überschreiben.
+      const seq = ++requestSeq.current;
+      setLoading(true);
+      setError("");
+      try {
+        const res = await api.startups({
+          view,
+          q: q || undefined,
+          category: category || undefined,
+          sort,
+          limit: PAGE_SIZE,
+          offset: append ? rows.length : 0,
+        });
+        if (seq !== requestSeq.current) return; // veraltet, ignorieren
+        const hits = res.hits || [];
+        setRows((prev) => (append ? [...prev, ...hits] : hits));
+        setTotal(res.total ?? hits.length);
+      } catch (e) {
+        if (seq !== requestSeq.current) return;
+        setError(e.message);
+        if (!append) setRows([]);
+      } finally {
+        if (seq === requestSeq.current) setLoading(false);
+      }
+    },
+    // rows bewusst nicht in den Deps: loadMore liest den Stand über die Closure
+    // des aktuellen Renders; der Seq-Guard fängt veraltete Antworten ab.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [view, q, category, sort]
+  );
+
+  const loadMore = useCallback(() => load(true), [load]);
 
   // Debounce, damit Tippen keine Abfragekaskade auslöst.
   useEffect(() => {
@@ -55,20 +79,29 @@ export default function App() {
   }, [load]);
 
   const openDomain = useCallback(async (domain) => {
-    setDetail({ domain });
+    setDetail({ domain, __loading: true });
     try {
       const res = await api.domain(domain);
       setDetail(res);
     } catch (e) {
+      setDetail(null);
       setError(e.message);
     }
   }, []);
 
-  const totals = useMemo(() => {
-    if (!stats) return null;
-    return stats;
-  }, [stats]);
+  // Nach dem Speichern der Einstellungen Kennzahlen/Kategorien auffrischen
+  const refreshMeta = useCallback(() => {
+    api.stats().then(setStats).catch(() => {});
+    api.categories().then((r) => setCategories(r.hits || [])).catch(() => {});
+  }, []);
 
+  const totals = stats;
+
+  const changeView = (next) => {
+    setView(next);
+    // Leads default auf Score, Markt auf Neueste – die Optionen unterscheiden sich
+    setSort(next === "leads" ? "leadscore" : "newest");
+  };
   return (
     <div className="app">
       <header className="head">
@@ -99,13 +132,13 @@ export default function App() {
       </header>
 
       {page === "settings" ? (
-        <Settings />
+        <Settings onSaved={refreshMeta} />
       ) : (
         <>
           <div className="views views-sub" role="tablist" aria-label="Ansicht">
             <button
               className={view === "market" ? "tab active" : "tab"}
-              onClick={() => setView("market")}
+              onClick={() => changeView("market")}
               role="tab"
               aria-selected={view === "market"}
             >
@@ -113,7 +146,7 @@ export default function App() {
             </button>
             <button
               className={view === "leads" ? "tab active" : "tab"}
-              onClick={() => setView("leads")}
+              onClick={() => changeView("leads")}
               role="tab"
               aria-selected={view === "leads"}
             >
@@ -149,19 +182,51 @@ export default function App() {
               ))}
             </select>
             <select value={sort} onChange={(e) => setSort(e.target.value)}>
-              <option value="newest">Neueste zuerst</option>
-              <option value="oldest">Älteste zuerst</option>
-              <option value="confidence">Konfidenz</option>
+              {view === "leads" ? (
+                <>
+                  <option value="leadscore">Bester Lead-Score</option>
+                  <option value="newest">Neueste zuerst</option>
+                  <option value="oldest">Älteste zuerst</option>
+                </>
+              ) : (
+                <>
+                  <option value="newest">Neueste zuerst</option>
+                  <option value="oldest">Älteste zuerst</option>
+                  <option value="confidence">Konfidenz</option>
+                </>
+              )}
             </select>
             <span className="count">
-              {loading ? "lädt …" : `${rows.length} Treffer`}
+              {loading && !rows.length
+                ? "lädt …"
+                : `${rows.length} von ${total} Treffer${loading ? " …" : ""}`}
             </span>
           </section>
 
-          {error ? <p className="error">Fehler: {error}</p> : null}
+          {error ? (
+            <p className="error">
+              Fehler: {error}{" "}
+              <button className="linklike" onClick={() => load(false)}>
+                Erneut versuchen
+              </button>
+            </p>
+          ) : null}
 
           <main>
-            <DomainTable rows={rows} view={view} onOpen={openDomain} />
+            <DomainTable
+              rows={rows}
+              view={view}
+              total={total}
+              loading={loading}
+              onOpen={openDomain}
+            />
+            {rows.length > 0 && rows.length < total ? (
+              <div className="more-row">
+                <button className="ghost" onClick={loadMore} disabled={loading}>
+                  {loading ? "Lädt …" : `Mehr laden (${total - rows.length} weitere)`}
+                </button>
+              </div>
+            ) : null}
           </main>
 
           {detail ? (

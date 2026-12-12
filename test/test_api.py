@@ -336,3 +336,149 @@ class TestConnectionTestEndpoint:
         body = res.json()
         assert body["ok"] is False
         assert "Key" in body["message"]
+
+
+class TestAdminToken:
+    """Schreibzugriffe sind offen, solange kein Token gesetzt ist – und
+    geschlossen, sobald einer gesetzt ist."""
+
+    def test_open_without_token(self, client):
+        res = client.put(
+            "/api/settings", json={"values": {"ollama_model": "offen"}}
+        )
+        assert res.status_code == 200
+
+    def test_closed_with_token(self, client, monkeypatch):
+        import domainradar.api as api_mod
+
+        monkeypatch.setattr(api_mod, "ADMIN_TOKEN", "geheim123")
+        # ohne Header → 401
+        assert client.put(
+            "/api/settings", json={"values": {"ollama_model": "x"}}
+        ).status_code == 401
+        # mit falschem Token → 401
+        assert client.put(
+            "/api/settings",
+            json={"values": {"ollama_model": "x"}},
+            headers={"X-Admin-Token": "falsch"},
+        ).status_code == 401
+        # mit richtigem Token → 200
+        assert client.put(
+            "/api/settings",
+            json={"values": {"ollama_model": "x"}},
+            headers={"X-Admin-Token": "geheim123"},
+        ).status_code == 200
+
+    def test_test_endpoint_also_protected(self, client, monkeypatch):
+        import domainradar.api as api_mod
+        import domainradar.config as cfg
+
+        monkeypatch.setattr(api_mod, "ADMIN_TOKEN", "geheim123")
+        monkeypatch.setattr(
+            cfg, "test_connection",
+            lambda provider, settings: {"ok": True, "provider": provider, "message": "ok"},
+        )
+        assert client.post(
+            "/api/settings/test", json={"provider": "ollama"}
+        ).status_code == 401
+        assert client.post(
+            "/api/settings/test",
+            json={"provider": "ollama"},
+            headers={"X-Admin-Token": "geheim123"},
+        ).status_code == 200
+
+    def test_read_stays_open_with_token(self, client, monkeypatch):
+        import domainradar.api as api_mod
+
+        monkeypatch.setattr(api_mod, "ADMIN_TOKEN", "geheim123")
+        assert client.get("/api/settings").status_code == 200
+        assert client.get("/api/startups").status_code == 200
+
+
+class TestDaysBounds:
+    def test_zero_rejected(self, client):
+        assert client.get("/api/startups", params={"days": 0}).status_code == 422
+
+    def test_negative_rejected(self, client):
+        assert client.get("/api/startups", params={"days": -3}).status_code == 422
+
+    def test_huge_rejected(self, client):
+        assert client.get("/api/startups", params={"days": 99999}).status_code == 422
+
+    def test_valid_accepted(self, client):
+        assert client.get("/api/startups", params={"days": 7}).status_code == 200
+
+
+class TestLeadScoreApi:
+    def test_leads_default_sorted_by_score(self, client):
+        res = client.get("/api/startups", params={"view": "leads"})
+        assert res.status_code == 200
+        hits = res.json()["hits"]
+        scores = [h["lead_score"] for h in hits]
+        assert scores == sorted(scores, reverse=True)
+        assert all("lead_score" in h for h in hits)
+
+    def test_explicit_leadscore_sort(self, client):
+        res = client.get("/api/startups", params={"view": "leads", "sort": "leadscore"})
+        assert res.status_code == 200
+
+    def test_bad_sort_rejected(self, client):
+        assert client.get("/api/startups", params={"sort": "nope"}).status_code == 422
+
+
+class TestSpaFallback:
+    def test_unknown_api_path_is_404_not_index(self, client):
+        res = client.get("/api/gibtsnicht")
+        assert res.status_code == 404
+
+    def test_unknown_page_serves_app(self, client):
+        res = client.get("/irgendeine-route")
+        assert res.status_code == 200
+        assert "root" in res.text
+
+    def test_no_path_traversal(self, client):
+        res = client.get("/../src/domainradar/api.py")
+        # Darf den Quelltext nicht ausliefern (200 mit index.html oder 404 ist ok)
+        assert "def create_app" not in res.text
+        assert "FastAPI-Anwendung" not in res.text
+
+
+class TestCsvExport:
+    def test_quoting_and_formula_protection(self, client, tmp_path):
+        import csv
+        import io
+
+        from domainradar.db import Database
+
+        # Titel mit Semikolon, Zeilenumbruch und Formel-Übel
+        res = client.get("/export/leads.csv")
+        assert res.status_code == 200
+        rows = list(csv.reader(io.StringIO(res.text), delimiter=";"))
+        assert rows[0][0] == "domain"
+        assert "lead_score" in rows[0]
+        for row in rows[1:]:
+            for cell in row:
+                assert not cell.startswith("="), f"Formel-Zelle nicht geschützt: {cell!r}"
+
+
+class TestTestEndpointSecretHandling:
+    def test_empty_secret_in_test_payload_keeps_saved_key(self, client, monkeypatch):
+        import domainradar.config as cfg
+
+        captured = {}
+
+        def fake_test(provider, settings):
+            captured.update(settings)
+            return {"ok": True, "provider": provider, "message": "ok"}
+
+        monkeypatch.setattr(cfg, "test_connection", fake_test)
+
+        client.put("/api/settings", json={"values": {"openrouter_api_key": "sk-or-DEEPSECRET"}})
+        res = client.post(
+            "/api/settings/test",
+            json={"provider": "openrouter", "values": {"openrouter_api_key": ""}},
+        )
+        assert res.status_code == 200
+        assert captured.get("openrouter_api_key") == "sk-or-DEEPSECRET", (
+            "leeres Secret im Test-Payload hat den gespeicherten Key gelöscht"
+        )

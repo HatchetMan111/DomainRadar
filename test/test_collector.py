@@ -166,3 +166,92 @@ class TestRunOnce:
         assert result.logs_seen == 1
         assert result.logs_failed == 1
         assert result.errors
+
+class TestRobustness:
+    """Kaputte Einträge dürfen den Log nicht für immer sperren."""
+
+    def test_bad_base64_entry_is_skipped_not_fatal(self, db, entries, monkeypatch):
+        broken = entries[1:] + [{"extra_data": "!!! kein base64 !!!"}]
+        monkeypatch.setattr(ctlog, "CTLog", lambda n, u: FakeLog(n, u, broken))
+        read, _ = collect_log(db, "fake", "https://fake.invalid", DomainFilter((".de",)))
+        # Der kaputte Eintrag zählt als gelesen, der Fortschritt geht weiter
+        assert read == len(broken)
+        assert db.get_log_progress("fake")[0] == len(broken)
+
+    def test_entry_without_de_bytes_skips_parsing(self, db, monkeypatch):
+        """Einträge ohne '.de' im Rohmaterial dürfen keine cert-Zeile erzeugen."""
+        import base64 as b64
+
+        payload = b64.b64encode(b"garbage ohne ende").decode()
+        fake_entries = [{"extra_data": payload}] * 3
+        monkeypatch.setattr(ctlog, "CTLog", lambda n, u: FakeLog(n, u, fake_entries))
+        read, new_domains = collect_log(
+            db, "fake", "https://fake.invalid", DomainFilter((".de",))
+        )
+        assert read == 3
+        assert new_domains == 0
+        assert db.conn.execute("SELECT COUNT(*) FROM certs").fetchone()[0] == 0
+
+
+class TestSeedAtHead:
+    """Beim Erstkontakt muss der Collector am Head einsteigen, nicht am Anfang."""
+
+    def _fake_with_tree(self, tree_size):
+        class Big(FakeLog):
+            def __init__(self, n, u):
+                super().__init__(n, u, [])
+
+            def get_sth(self):
+                return ctlog.STH(tree_size, 1_800_000_000_000, "x")
+
+        return Big
+
+    def test_first_contact_starts_at_head(self, db, monkeypatch):
+        from domainradar.collector import seed_at_head
+
+        Big = self._fake_with_tree(1_000_000)
+        monkeypatch.setattr(ctlog, "CTLog", lambda n, u: Big(n, u))
+        assert seed_at_head(db, "biglog", "https://x.invalid", 0) is True
+        assert db.get_log_progress("biglog")[0] == 1_000_000
+
+    def test_backfill_walks_back(self, db, monkeypatch):
+        from domainradar.collector import seed_at_head
+
+        Big = self._fake_with_tree(1_000_000)
+        monkeypatch.setattr(ctlog, "CTLog", lambda n, u: Big(n, u))
+        seed_at_head(db, "biglog", "https://x.invalid", 500)
+        assert db.get_log_progress("biglog")[0] == 999_500
+
+    def test_known_log_is_not_reseeded(self, db, monkeypatch):
+        from domainradar.collector import seed_at_head
+
+        Big = self._fake_with_tree(1_000_000)
+        monkeypatch.setattr(ctlog, "CTLog", lambda n, u: Big(n, u))
+        db.upsert_log("biglog", "https://x.invalid")
+        db.set_log_progress("biglog", 123)
+        assert seed_at_head(db, "biglog", "https://x.invalid", 0) is False
+        assert db.get_log_progress("biglog")[0] == 123
+
+
+class TestRunOnceSeeds:
+    def test_run_once_does_not_read_history(self, db, monkeypatch):
+        """run_once mit Backfill 0 darf einen neuen Log nicht von 0 lesen."""
+        from domainradar import config as cfg
+
+        monkeypatch.setattr(
+            ctlog, "discover_logs", lambda: [("huge", "https://x.invalid")]
+        )
+
+        class Huge(FakeLog):
+            def __init__(self, n, u):
+                super().__init__(n, u, [{"extra_data": ""}] * 5)
+
+            def get_sth(self):
+                return ctlog.STH(999_999_999, 1_800_000_000_000, "x")
+
+        monkeypatch.setattr(ctlog, "CTLog", lambda n, u: Huge(n, u))
+        result = run_once(db)
+        # Gesät am Head → keine Einträge gelesen, aber als gesehen gezählt
+        assert result.logs_seen == 1
+        assert result.certs_read == 0
+        assert db.get_log_progress("huge")[0] == 999_999_999

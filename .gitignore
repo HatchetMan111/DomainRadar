@@ -8,3 +8,6 @@ data/
 *.db-wal
 *.db-shm
 .env
+
+# Artefakt des Installer-Mocks (wget-Attrappe schreibt URL-Pfade)
+https:/

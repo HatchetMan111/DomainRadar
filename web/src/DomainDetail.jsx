@@ -1,15 +1,41 @@
+import { useEffect } from "react";
+
 // Detailansicht: was auf der Seite stand, wie sie eingeordnet wurde, was sich tat.
 export default function DomainDetail({ data, onClose }) {
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
   if (!data) return null;
 
-  const { changes = [], ...d } = data;
+  if (data.__loading) {
+    return (
+      <div className="overlay" onClick={onClose}>
+        <div className="detail" role="dialog" aria-modal="true" aria-label="Domain wird geladen">
+          <p className="empty">Lädt {data.domain} …</p>
+        </div>
+      </div>
+    );
+  }
+
+  const { changes = [], display_name, ...d } = data;
 
   return (
     <div className="overlay" onClick={onClose}>
-      <div className="detail" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="detail"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Details zu ${display_name || d.domain}`}
+        onClick={(e) => e.stopPropagation()}
+      >
         <header className="detail-head">
           <div>
-            <h2>{d.display_name || d.domain}</h2>
+            <h2>{display_name || d.domain}</h2>
             <p className="sub">
               {d.title || "kein Titel"}
               {d.final_url ? ` · ${d.final_url}` : ""}
@@ -29,16 +55,19 @@ export default function DomainDetail({ data, onClose }) {
             label="Eigenes Produkt"
             value={d.sells_own_product ? "ja" : "nein"}
           />
-          <Field
-            label="Konfidenz"
-            value={d.confidence != null ? d.confidence.toFixed(2) : "–"}
-          />
+          <Field label="Konfidenz" value={fmtScore(d.confidence)} />
           <Field label="Betreiber" value={d.company_name || "–"} />
           <Field label="Rechtsform" value={d.legal_form || "–"} />
           <Field label="Sprache" value={d.lang || "–"} />
           <Field label="Textmenge" value={`${d.text_len || 0} Zeichen`} />
           <Field label="HTTP" value={d.http_status ?? "–"} />
           <Field label="Geparkt" value={d.is_parked ? "ja" : "nein"} />
+          {d.classify_provider ? (
+            <Field
+              label="Eingeordnet über"
+              value={`${d.classify_provider}${d.classify_model ? ` (${d.classify_model})` : ""}`}
+            />
+          ) : null}
         </div>
 
         {d.meta_description ? (
@@ -92,4 +121,9 @@ function fmt(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString("de-DE");
+}
+
+function fmtScore(value) {
+  if (typeof value !== "number" || Number.isNaN(value)) return "–";
+  return value.toFixed(2);
 }

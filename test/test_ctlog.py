@@ -138,3 +138,68 @@ class TestIterLogNames:
         indices = {idx for idx, _ in out}
         # Indizes müssen im Bereich des Logs liegen
         assert all(i >= 100 for i in indices)
+
+class TestIterEntriesGaps:
+    def test_partial_chunk_does_not_skip_entries(self, monkeypatch):
+        """Wenn der Server weniger liefert als angefordert, darf nichts übersprungen werden."""
+        client = CTLog("t", "https://example.invalid")
+
+        # Server liefert immer nur 2 Einträge, obwohl 1000 angefordert wurden
+        def fake_get(start, end):
+            return [{"i": start}, {"i": start + 1}]
+
+        monkeypatch.setattr(client, "get_entries", fake_get)
+        # Ohne Schutz würde er endlos weiterfragen – nach 3 Chunks abbrechen
+        out = []
+        for i, entry in enumerate(client.iter_entries(0, 10)):
+            out.append(entry["i"])
+            if i >= 5:
+                break
+        assert out == [0, 1, 2, 3, 4, 5], f"Lücke oder falsche Reihenfolge: {out}"
+
+
+class TestHttpRetry:
+    def test_503_retries_then_succeeds(self, monkeypatch):
+        import io
+        import urllib.error
+
+        calls = {"n": 0}
+
+        class Resp:
+            status = 200
+
+            def read(self, *a):
+                return b'{"tree_size": 42, "timestamp": 1000}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def flaky(req, timeout=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", {}, io.BytesIO(b"busy"))
+            return Resp()
+
+        monkeypatch.setattr("urllib.request.urlopen", flaky)
+        monkeypatch.setattr("time.sleep", lambda *a: None)
+        sth = CTLog("t", "https://example.invalid").get_sth()
+        assert sth.tree_size == 42
+        assert calls["n"] == 2
+
+    def test_404_does_not_retry(self, monkeypatch):
+        import urllib.error
+
+        calls = {"n": 0}
+
+        def not_found(req, timeout=None):
+            calls["n"] += 1
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+
+        monkeypatch.setattr("urllib.request.urlopen", not_found)
+        monkeypatch.setattr("time.sleep", lambda *a: None)
+        with pytest.raises(CTLogError):
+            CTLog("t", "https://example.invalid").get_sth()
+        assert calls["n"] == 1

@@ -11,11 +11,14 @@ weist darauf hin.
 
 from __future__ import annotations
 
+import csv
+import hmac
+import io
 import logging
 import os
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
@@ -26,9 +29,24 @@ from .domains import display_name
 log = logging.getLogger("domainradar.api")
 
 DB_PATH = os.environ.get("DOMAINRADAR_DB", "/opt/domainradar/data/domainradar.db")
+# Optionales Schreib-Passwort. Ist DOMAINRADAR_ADMIN_TOKEN gesetzt, brauchen
+# PUT /api/settings und POST /api/settings/test den Header `X-Admin-Token`.
+# Ohne Token bleibt die App offen – das ist der dokumentierte LAN-Default,
+# aber mit gesetztem Token wird Settings-Schreiben (und damit der SSRF-ähnliche
+# Verbindungstest auf beliebige URLs) abgesichert.
+ADMIN_TOKEN = os.environ.get("DOMAINRADAR_ADMIN_TOKEN", "")
 WEB_DIST = Path(os.environ.get("DOMAINRADAR_WEB", "/opt/domainradar/web"))
 HOST = os.environ.get("DOMAINRADAR_HOST", "0.0.0.0")
 PORT = int(os.environ.get("DOMAINRADAR_PORT", "8477"))
+
+
+def _require_admin(request: Request) -> None:
+    """Schreibzugriff nur mit Admin-Token, wenn einer konfiguriert ist."""
+    if not ADMIN_TOKEN:
+        return
+    token = request.headers.get("x-admin-token", "")
+    if not hmac.compare_digest(token, ADMIN_TOKEN):
+        raise HTTPException(status_code=401, detail="Admin-Token erforderlich oder falsch")
 
 
 def create_app(db_path: str = DB_PATH) -> FastAPI:
@@ -40,7 +58,7 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
-        allow_methods=["GET"],
+        allow_methods=["GET", "PUT", "POST"],
         allow_headers=["*"],
     )
 
@@ -61,11 +79,19 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         category: str | None = None,
         segment: str | None = Query(None, pattern="^(b2b|b2c)?$"),
         q: str | None = None,
-        days: int | None = None,
+        days: int | None = Query(None, ge=1, le=3650),
         limit: int = Query(50, ge=1, le=500),
         offset: int = Query(0, ge=0),
-        sort: str = Query("newest", pattern="^(newest|oldest|confidence)$"),
+        sort: str = Query("newest", pattern="^(newest|oldest|confidence|leadscore)$"),
     ):
+        from . import config
+
+        settings = config.load(db)
+        targets = tuple(
+            t.strip()
+            for t in str(settings.get("target_categories", "")).split(",")
+            if t.strip()
+        )
         result = db.search(
             view=view,
             country=country,
@@ -73,6 +99,7 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
             segment=segment,
             q=q,
             days=days,
+            target_categories=targets,
             limit=limit,
             offset=offset,
             sort=sort,
@@ -130,7 +157,8 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         }
 
     @app.put("/api/settings")
-    def put_settings(payload: dict):
+    def put_settings(payload: dict, request: Request):
+        _require_admin(request)
         """Einstellungen speichern.
 
         Bewusst ein `PUT` mit vollständigem Objekt: so kann die Oberfläche
@@ -154,7 +182,8 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         }
 
     @app.post("/api/settings/test")
-    def test_setting(payload: dict):
+    def test_setting(payload: dict, request: Request):
+        _require_admin(request)
         """Verbindung zu einem Provider prüfen.
 
         Ein echter Minimal-Call, kein Port-Check: ein offener Port sagt nichts
@@ -172,8 +201,13 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         # bevor man speichert.
         settings = config.load(db)
         for key, value in (payload.get("values") or {}).items():
-            if key in config.DEFAULTS and value is not None:
-                settings[key] = value
+            if key not in config.DEFAULTS or value is None:
+                continue
+            # Leere Geheimnisse dürfen einen gespeicherten Key nicht löschen –
+            # die Oberfläche schickt das (korrekt geleerte) Feld sonst immer mit.
+            if key in config.SECRET_KEYS and str(value) == "":
+                continue
+            settings[key] = value
 
         return config.test_connection(provider, settings)
 
@@ -210,25 +244,47 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
 
     @app.get("/export/leads.csv", response_class=PlainTextResponse)
     def export_leads():
-        rows = db.search(view="leads", limit=500)
-        lines = ["domain;title;category;segment;company_name;legal_form;first_seen"]
+        """Leads als CSV. Mit korrektem Quoting und Formelschutz.
+
+        Titel stammen von fremden Webseiten – ein Wert wie `=HEUTE()` oder mit
+        Semikolon/Zeilenumbruch würde sonst die Tabelle sprengen oder in Excel
+        als Formel laufen. Deshalb csv-Modul statt String-Verkettung und ein
+        führendes `'` vor Zeichen, die Tabellenkalkulationen ausführen.
+        """
+        from . import config
+
+        settings = config.load(db)
+        targets = tuple(
+            t.strip()
+            for t in str(settings.get("target_categories", "")).split(",")
+            if t.strip()
+        )
+        rows = db.search(view="leads", target_categories=targets, limit=5000)
+
+        buf = io.StringIO()
+        writer = csv.writer(buf, delimiter=";", quoting=csv.QUOTE_MINIMAL, lineterminator="\n")
+        writer.writerow(
+            ["domain", "title", "category", "segment", "company_name",
+             "legal_form", "confidence", "lead_score", "first_seen"]
+        )
         for r in rows["hits"]:
-            lines.append(
-                ";".join(
-                    str(x if x is not None else "").replace(";", ",")
-                    for x in (
-                        r["domain"],
-                        r["title"],
-                        r["category"],
-                        r["segment"],
-                        r["company_name"],
-                        r["legal_form"],
-                        r["first_seen"],
-                    )
-                )
+            writer.writerow(
+                [
+                    _csv_safe(r["domain"]),
+                    _csv_safe(r["title"]),
+                    _csv_safe(r["category"]),
+                    _csv_safe(r["segment"]),
+                    _csv_safe(r["company_name"]),
+                    _csv_safe(r["legal_form"]),
+                    _csv_safe(r["confidence"]),
+                    _csv_safe(round(r.get("lead_score") or 0, 3)),
+                    _csv_safe(r["first_seen"]),
+                ]
             )
         return PlainTextResponse(
-            "\n".join(lines), media_type="text/csv; charset=utf-8"
+            buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="domainradar-leads.csv"'},
         )
 
     # ---------- Statisches Frontend ----------
@@ -246,9 +302,14 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
 
         @app.get("/{path:path}")
         def spa(path: str):
-            # SPA-Fallback: unbekannte Pfade an die App geben
-            candidate = dist / path
-            if candidate.is_file():
+            # SPA-Fallback: unbekannte Pfade an die App geben – aber keine
+            # API-Pfade. Ein Tippfehler bei /api/... muss 404 liefern, nicht
+            # die HTML-Oberfläche mit Status 200.
+            if path.startswith("api/") or path.startswith("export/") or path == "feed.xml":
+                raise HTTPException(status_code=404, detail="Nicht gefunden")
+            base = dist.resolve()
+            candidate = (base / path).resolve()
+            if candidate.is_file() and (candidate == base or base in candidate.parents):
                 return FileResponse(str(candidate))
             return FileResponse(str(dist / "index.html"))
     else:
@@ -291,6 +352,14 @@ def _resolve_web_dist() -> Path | None:
         if cand.exists():
             return cand
     return None
+
+
+def _csv_safe(value) -> str:
+    """Wert für CSV neutralisieren (Formel-Injection-Schutz)."""
+    text = "" if value is None else str(value)
+    if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
 
 
 def _xml_escape(text: str) -> str:

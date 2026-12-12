@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -159,13 +159,18 @@ class Database:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """Transaktion mit Commit, bei Fehler Rollback."""
+        """Transaktion mit Commit, bei Fehler Rollback.
+
+        Wichtig: `sqlite3.Connection` hat kein `cancel()` (das ist ein
+        Denkfehler aus der `asyncio`-Welt). Ein falsch benannter Aufruf hier
+        würde die eigentliche Ausnahme mit einem `AttributeError` verdecken.
+        """
         conn = self.conn
         try:
             yield conn
             conn.commit()
         except Exception:
-            conn.cancel()
+            conn.rollback()
             raise
 
     def close(self) -> None:
@@ -194,6 +199,18 @@ class Database:
         if row is None:
             return 0, "active"
         return int(row["tree_size"]), str(row["state"])
+
+    def log_exists(self, log_name: str) -> bool:
+        """True, wenn der Log schon einmal gesehen wurde.
+
+        Damit unterscheidet der Collector "noch nie gelesen" (Fortschritt 0,
+        weil es den Log noch nicht gab) von "gelesen, Fortschritt 0" – nur im
+        ersten Fall darf auf den aktuellen Head gesprungen werden.
+        """
+        row = self.conn.execute(
+            "SELECT 1 FROM logs WHERE name=?", (log_name,)
+        ).fetchone()
+        return row is not None
 
     def set_log_progress(
         self, log_name: str, tree_size: int, error: str | None = None
@@ -263,10 +280,28 @@ class Database:
             return con.total_changes - before
 
     def domains_without_fetch(self, limit: int = 200) -> list[str]:
+        """Domains, die (erneut) gelesen werden sollen.
+
+        Drei Fälle:
+        - noch nie gelesen (`fetched_at IS NULL`) → sofort
+        - gelesen, aber fehlerhaft und der Versuch ist über einen Tag alt
+          → erneuter Versuch
+        - erfolgreich gelesen oder geparkt → nicht mehr
+
+        Die `fetched_at`-Bedingung ist wichtig: ohne sie würden tote Domains
+        (DNS-Fehler) bei jedem Lauf ganz vorne in der Warteschlange stehen
+        und frische Domains aushungern, weil nach `first_seen` sortiert wird.
+        """
         rows = self.conn.execute(
             """SELECT domain FROM domains
-                WHERE http_status IS NULL AND is_parked = 0
-                ORDER BY first_seen ASC LIMIT ?""",
+                WHERE is_parked = 0
+                  AND (
+                    fetched_at IS NULL
+                    OR (fetch_error IS NOT NULL
+                        AND fetched_at < datetime('now', '-1 day'))
+                  )
+                ORDER BY COALESCE(fetched_at, first_seen) ASC
+                LIMIT ?""",
             (limit,),
         ).fetchall()
         return [r["domain"] for r in rows]
@@ -374,6 +409,7 @@ class Database:
         segment: str | None = None,
         q: str | None = None,
         days: int | None = None,
+        target_categories: tuple[str, ...] = (),
         limit: int = 50,
         offset: int = 0,
         sort: str = "newest",
@@ -381,7 +417,17 @@ class Database:
         """Gefilterte Liste für die API.
 
         `view="leads"` blendet geparkte Seiten aus, verlangt ein Produkt und
-        sortiert nach einem erklärbaren Score.
+        sortiert nach `lead_score` – einer erklärbaren Regelrechnung:
+
+            0,35 · eigenes Produkt
+          + 0,25 · Konfidenz der Klassifikation
+          + 0,20 · Betreiber bekannt (Firmenname im Impressum)
+          + 0,10 · Seite in den letzten 30 Tagen geändert ("lebt")
+          + 0,10 · Kategorie ist ein Zielkriterium
+
+        Der Score wird in SQL berechnet und als `lead_score` mitgeliefert,
+        damit die Oberfläche ihn anzeigen und der CSV-Export ihn mitausgeben
+        kann. Er ist bewusst transparent statt einer Blackbox.
         """
         where = ["1=1"]
         params: list[Any] = []
@@ -406,13 +452,34 @@ class Database:
         if q:
             where.append("(domain LIKE ? OR COALESCE(title,'') LIKE ?)")
             params.extend([f"%{q}%", f"%{q}%"])
-        if days:
-            where.append(f"first_seen >= datetime('now', '-{int(days)} days')")
+        if days is not None and days > 0:
+            where.append("first_seen >= datetime('now', ?)")
+            params.append(f"-{int(days)} days")
 
         where_sql = " AND ".join(where)
 
+        # Score-Ausdruck mit gebundenen Werten für die Zielkategorien.
+        score_params: list[Any] = []
+        if target_categories:
+            marks = ",".join("?" for _ in target_categories)
+            target_term = f"CASE WHEN category IN ({marks}) THEN 1 ELSE 0 END"
+            score_params.extend(target_categories)
+        else:
+            target_term = "0"
+        score_sql = (
+            "("
+            "0.35 * COALESCE(sells_own_product, 0)"
+            " + 0.25 * COALESCE(confidence, 0)"
+            " + 0.20 * CASE WHEN company_name IS NOT NULL AND company_name != '' THEN 1 ELSE 0 END"
+            " + 0.10 * CASE WHEN last_change_at >= datetime('now', '-30 days') THEN 1 ELSE 0 END"
+            f" + 0.10 * {target_term}"
+            ")"
+        )
+
         if sort == "oldest":
             order = "first_seen ASC"
+        elif sort == "leadscore" or (view == "leads" and sort == "newest"):
+            order = "lead_score DESC, first_seen DESC"
         elif sort == "confidence" and view != "leads":
             order = "confidence DESC, first_seen DESC"
         else:
@@ -423,8 +490,9 @@ class Database:
         ).fetchone()["n"]
 
         rows = self.conn.execute(
-            f"SELECT * FROM domains WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?",
-            (*params, limit, offset),
+            f"SELECT *, {score_sql} AS lead_score FROM domains "
+            f"WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*score_params, *params, limit, offset),
         ).fetchall()
 
         return {"total": total, "hits": [dict(r) for r in rows]}

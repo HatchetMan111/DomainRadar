@@ -46,7 +46,7 @@ class DomainFilter:
         if not raw:
             return None
 
-        name = raw.strip().lower()
+        name = raw.strip().lower().rstrip(".")
 
         # Wildcards und IDN-Prefixe entfernen
         if name.startswith("*."):
@@ -101,7 +101,11 @@ class DomainFilter:
 def display_name(domain: str) -> str:
     """Punycode für die Anzeige in Unicode zurückverwandeln.
 
-    `xn--fassnachtskostme-wzb.de` wird zu `faßnachtskostüme-wzb.de`.
+    `xn--bcher-kva.de` wird zu `bücher.de`. Das Suffix in
+    `xn--fassnachtskostme-wzb.de` gehört zur Kodierung und dekodiert
+    korrekt zu `fassnachtskostüme.de` – kein Datenverlust (per
+    Roundtrip-Test belegt).
+
     Schlägt die Dekodierung fehl, bleibt der Punycode stehen – lieber
     unverändert als kaputt.
     """

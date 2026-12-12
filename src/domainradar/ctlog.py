@@ -13,10 +13,11 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Iterable, Iterator
+from typing import Any, Iterable, Iterator
 
 log = logging.getLogger(__name__)
 
@@ -45,20 +46,34 @@ class STH:
 
 
 def _http_get_json(url: str, timeout: int = DEFAULT_TIMEOUT) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status != 200:
-                raise CTLogError(f"HTTP {resp.status} für {url}")
-            body = resp.read()
-    except urllib.error.HTTPError as exc:
-        raise CTLogError(f"HTTP {exc.code} für {url}: {exc.reason}") from exc
-    except urllib.error.URLError as exc:
-        raise CTLogError(f"Netzwerkfehler für {url}: {exc.reason}") from exc
-    try:
-        return json.loads(body)
-    except ValueError as exc:
-        raise CTLogError(f"Ungültiges JSON von {url}: {exc}") from exc
+    """JSON holen, mit kurzer Wiederholung bei Rate-Limits (429/502/503/504).
+
+    CT-Logs drosseln unter Last gern mit 429 oder 503. Ein einziger Versuch
+    pro Timer-Lauf würde den ganzen Lauf kippen; drei Versuche mit kleiner
+    Pause fangen die meisten Aussetzer ab.
+    """
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    raise CTLogError(f"HTTP {resp.status} für {url}")
+                body = resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 502, 503, 504) and attempt < 2:
+                log.debug("%s: HTTP %d, Versuch %d/3", url, exc.code, attempt + 1)
+                time.sleep(1.5 * (attempt + 1))
+                last_exc = exc
+                continue
+            raise CTLogError(f"HTTP {exc.code} für {url}: {exc.reason}") from exc
+        except urllib.error.URLError as exc:
+            raise CTLogError(f"Netzwerkfehler für {url}: {exc.reason}") from exc
+        try:
+            return json.loads(body)
+        except ValueError as exc:
+            raise CTLogError(f"Ungültiges JSON von {url}: {exc}") from exc
+    raise CTLogError(f"Nach 3 Versuchen fehlgeschlagen: {url} ({last_exc})")
 
 
 class CTLog:
@@ -113,11 +128,19 @@ class CTLog:
                 )
                 return
             yield from entries
-            idx = end + 1
+            # Tatsächlich gelieferte Anzahl fortschreiben. Ein Server, der
+            # weniger liefert als angefordert, darf keine Lücke reißen –
+            # mit `end + 1` würden die fehlenden Einträge für immer übersprungen.
+            idx += len(entries)
 
 
-def der_certificates(extra_data_b64: str) -> Iterator[bytes]:
-    """Rohe DER-Zertifikate aus dem `extra_data`-Feld eines CT-Eintrags.
+def der_certificates(extra_data_b64: str) -> Iterator[Any]:
+    """Zertifikate aus base64-kodiertem `extra_data` (siehe `der_certificates_from_raw`)."""
+    yield from der_certificates_from_raw(base64.b64decode(extra_data_b64))
+
+
+def der_certificates_from_raw(raw: bytes) -> Iterator[Any]:
+    """Rohe DER-Zertifikate aus dem dekodierten `extra_data`.
 
     RFC 6962 spezifiziert `extra_data` als Folge von
     `opaque type<3> || uint24 length || bytes` – bei `precert_entry` zusätzlich
@@ -127,10 +150,11 @@ def der_certificates(extra_data_b64: str) -> Iterator[bytes]:
     Deshalb scannen wir nach der DER-Sequenz (`0x30`) und lassen den
     `cryptography`-Parser entscheiden, was ein gültiges Zertifikat ist. Das ist
     robuster als ein fixer Offset und kostet bei ~1 KB pro Eintrag nichts.
+
+    Rückgabe sind `cryptography`-Zertifikatsobjekte, keine Rohbytes.
     """
     from cryptography import x509
 
-    raw = base64.b64decode(extra_data_b64)
     i = 0
     n = len(raw)
     while i < n - 4:
@@ -169,8 +193,8 @@ def sans_from_cert(cert) -> list[str]:
     return [n.lower() for n in ext.value.get_values_for_type(x509.DNSName)]
 
 
-def parse_entry(entry: dict) -> tuple[list[bytes], list[str]]:
-    """Ein `get-entries`-Eintrag → (DER-Zertifikate, SAN-Namen)."""
+def parse_entry(entry: dict) -> tuple[list[Any], list[str]]:
+    """Ein `get-entries`-Eintrag → (Zertifikatsobjekte, SAN-Namen)."""
     certs = list(der_certificates(entry.get("extra_data", "")))
     names: list[str] = []
     for cert in certs:
