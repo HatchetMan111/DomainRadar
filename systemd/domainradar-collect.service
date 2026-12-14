@@ -11,4 +11,13 @@ WorkingDirectory=/opt/domainradar
 EnvironmentFile=/opt/domainradar/.env
 ExecStart=/opt/domainradar/venv/bin/python -m domainradar.collector
 TimeoutStartSec=infinity
+# Härtung wie domainradar-api (die App schreibt nur ihre Datenbank)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/domainradar/data
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
 Nice=10

@@ -16,7 +16,9 @@
 #    bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DomainRadar/main/install/domainradar.sh)"
 #
 #  Mit Optionen (direkt hinter dem schließenden Anführungszeichen):
-#    ... " --id 250 --memory 8192 --cores 4 --ollama
+#    ... " --id 250 --memory 8192 --cores 4 --ollama --api-token <token>
+#  Reproduzierbar (empfohlen): eine Version/ einen Commit pinnen:
+#    ... " --ref v0.2.0
 #
 #  Lokales LLM (Ollama, CPU-Inferenz) gleich mitinstallieren:
 #    ... " --ollama
@@ -37,8 +39,14 @@ set -Eeuo pipefail
 APP_NAME="domainradar"
 CT_HOSTNAME="domainradar"
 REPO_URL="https://github.com/HatchetMan111/DomainRadar.git"
-RAW_URL="https://raw.githubusercontent.com/HatchetMan111/DomainRadar/main/install/domainradar.sh"
-ONE_LINER="bash -c \"\$(wget -qLO - ${RAW_URL})\""
+# Referenz (Branch/Tag/Commit-SHA), aus der Inner-Script + Source EINMAL
+# als Tarball geholt werden. Fuer reproduzierbare Installs einen Tag/SHA
+# pinnen, z. B. --ref v0.2.0 oder DOMAINRADAR_REF=<sha>. Der Einzeiler
+# selbst laeuft von "main" (Bootstrap) -- Inner-Code und Source stammen
+# aber garantiert aus demselben Snapshot (s. do_install).
+SOURCE_REF="${DOMAINRADAR_REF:-main}"
+EXPECTED_INNER_VERSION="5"
+ONE_LINER="bash -c \"\$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DomainRadar/${SOURCE_REF}/install/domainradar.sh)\""
 APP_PORT="8477"
 DEFAULT_CORES=2
 DEFAULT_RAM=2048
@@ -60,6 +68,9 @@ INSTALL_OLLAMA=0
 DEBUG=0
 ASSUME_YES=0
 
+API_TOKEN="${DOMAINRADAR_API_TOKEN:-}"
+CT_ID_SET=0; CORES_SET=0; MEMORY_SET=0; ROOTFS_SET=0
+TMPL_STORAGE=""
 CT_CORES="${CT_CORES:-$DEFAULT_CORES}"
 CT_MEMORY="${CT_MEMORY:-$DEFAULT_RAM}"
 CT_SWAP="${CT_SWAP:-$DEFAULT_SWAP}"
@@ -81,6 +92,7 @@ msg_ok()   { echo "${C_OK}✓${C_RESET} $*"; }
 msg_warn() { echo "${C_WARN}!${C_RESET} $*"; }
 msg_error(){ echo "${C_ERR}✗${C_RESET} $*" >&2; }
 die()      { msg_error "$*"; exit 1; }
+cleanup_stage() { [ -n "${STAGE_DIR:-}" ] && rm -rf -- "$STAGE_DIR"; }
 
 header() {
   echo "${C_BOLD}${APP_NAME} – Proxmox-VE-Installer${C_RESET}"
@@ -119,7 +131,32 @@ on_error() {
 }
 
 usage() {
-  sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+  cat <<EOF
+DomainRadar-Installer (Proxmox VE)
+
+Aufruf (Einzeiler, gepinnt empfohlen):
+  bash -c "\$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DomainRadar/${SOURCE_REF}/install/domainradar.sh)" -- [OPTIONEN]
+
+Optionen:
+  --id <100-999999999>    Container-ID (Default: naechste freie)
+  --hostname <name>       Container-Hostname (Default: domainradar)
+  --storage <name>        Storage (Default: erstes mit content=rootdir)
+  --cores <n>             vCPUs (1-64, Default: 2; --ollama: 4)
+  --memory <MB>           RAM (128-1048576, Default: 2048; --ollama: 8192)
+  --swap <MB>             Swap (0-16384, Default: 512)
+  --rootfs <GB>           Disk (1-1024, Default: 8; --ollama: 24)
+  --bridge <name>         Bridge (Default: vmbr0)
+  --ip <cidr|dhcp>        Statische IP
+  --port <1-65535>        Web-Port (Default: 8477)
+  --api-token <token>     Bearer-Token fuer die API (sonst offen im LAN!)
+  --ref <ref>             Branch/Tag/SHA fuer Quellcode (Default: main; Pinning empfohlen)
+  --ollama                Lokales LLM mitinstallieren (fueher: --no-ollama)
+  --cron                  Zeitplaene per cron statt systemd-Timern
+  --update|--status|--uninstall   Betriebsmodi
+  --yes|-y                Rueckfragen (Uninstall) ueberspringen
+  --debug                 bash -x
+  --help|-h               Diese Hilfe
+EOF
   exit 0
 }
 
@@ -135,18 +172,24 @@ parse_args() {
     args=("${args[@]:1}")
   fi
 
+  need_val() {
+    [ "${#args[@]}" -ge 2 ] || die "$1 braucht einen Wert (z. B. $1 ...)"
+    [[ "${args[1]}" != --* ]] || die "$1 braucht einen Wert, kein Flag (bekommen: ${args[1]})"
+  }
   while [[ ${#args[@]} -gt 0 ]]; do
     case "${args[0]}" in
-      --id|-ctid)       CT_ID="${args[1]}"; args=("${args[@]:2}") ;;
-      --hostname)       CT_HOSTNAME="${args[1]}"; args=("${args[@]:2}") ;;
-      --storage)        CT_STORAGE="${args[1]}"; args=("${args[@]:2}") ;;
-      --cores)          CT_CORES="${args[1]}"; args=("${args[@]:2}") ;;
-      --memory)         CT_MEMORY="${args[1]}"; args=("${args[@]:2}") ;;
-      --swap)           CT_SWAP="${args[1]}"; args=("${args[@]:2}") ;;
-      --rootfs)         CT_ROOTFS="${args[1]}"; args=("${args[@]:2}") ;;
-      --bridge)         CT_BRIDGE="${args[1]}"; args=("${args[@]:2}") ;;
-      --ip)             CT_IP="${args[1]}"; args=("${args[@]:2}") ;;
-      --port)           WEB_PORT="${args[1]}"; args=("${args[@]:2}") ;;
+      --id|-ctid)       need_val --id;       CT_ID="${args[1]}"; CT_ID_SET=1; args=("${args[@]:2}") ;;
+      --hostname)       need_val --hostname; CT_HOSTNAME="${args[1]}"; args=("${args[@]:2}") ;;
+      --storage)        need_val --storage;  CT_STORAGE="${args[1]}"; args=("${args[@]:2}") ;;
+      --cores)          need_val --cores;    CT_CORES="${args[1]}"; CORES_SET=1; args=("${args[@]:2}") ;;
+      --memory)         need_val --memory;   CT_MEMORY="${args[1]}"; MEMORY_SET=1; args=("${args[@]:2}") ;;
+      --swap)           need_val --swap;     CT_SWAP="${args[1]}"; args=("${args[@]:2}") ;;
+      --rootfs)         need_val --rootfs;   CT_ROOTFS="${args[1]}"; ROOTFS_SET=1; args=("${args[@]:2}") ;;
+      --bridge)         need_val --bridge;   CT_BRIDGE="${args[1]}"; args=("${args[@]:2}") ;;
+      --ip)             need_val --ip;       CT_IP="${args[1]}"; args=("${args[@]:2}") ;;
+      --port)           need_val --port;     WEB_PORT="${args[1]}"; args=("${args[@]:2}") ;;
+      --api-token)      need_val --api-token; API_TOKEN="${args[1]}"; args=("${args[@]:2}") ;;
+      --ref)            need_val --ref;      SOURCE_REF="${args[1]}"; args=("${args[@]:2}") ;;
       --update)         MODE="update"; args=("${args[@]:1}") ;;
       --uninstall)      MODE="uninstall"; args=("${args[@]:1}") ;;
       --status)         MODE="status"; args=("${args[@]:1}") ;;
@@ -169,7 +212,7 @@ trap 'on_error $? $LINENO "$BASH_COMMAND"' ERR
 
 require_host_prereqs() {
   local missing=()
-  for tool in pct pveam pvesm pvesh; do
+  for tool in pct pveam pvesm pvesh wget tar awk grep sed sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
   done
   (( ${#missing[@]} == 0 )) || die "Fehlende Werkzeuge auf dem Proxmox-Host: ${missing[*]}"
@@ -177,8 +220,15 @@ require_host_prereqs() {
 }
 
 find_ct_by_hostname() {
-  # pct list: "VMID Status Lock Name" – der Hostname steht im LETZTEN Feld
-  pct list 2>/dev/null | awk -v h="$CT_HOSTNAME" 'NR>1 && $NF==h {print $1; exit}'
+  # pct list: "VMID Status Lock Name" – der Hostname steht im LETZTEN Feld.
+  # Hostnamen sind in PVE nicht eindeutig: bei >1 Treffer abbrechen statt
+  # still den ersten (falschen) Container zu treffen.
+  local ids
+  ids="$(pct list 2>/dev/null | awk -v h="$CT_HOSTNAME" 'NR>1 && $NF==h {print $1}')"
+  if [ "$(printf '%s\n' "$ids" | grep -c .)" -gt 1 ]; then
+    die "Mehrere Container mit Hostname '$CT_HOSTNAME': $(printf '%s ' $ids)-- bitte per --hostname eindeutig machen oder direkt per --id arbeiten"
+  fi
+  printf '%s\n' "$ids" | head -1
 }
 
 next_free_ctid() {
@@ -230,21 +280,89 @@ pick_storage() {
   echo "${storage:-local-lvm}"
 }
 
+pick_template_storage() {
+  # Erstes Storage mit content=vztmpl aus storage.cfg, sonst "local".
+  local cfg="${PVE_STORAGE_CFG:-/etc/pve/storage.cfg}" s=""
+  if [ -n "${TMPL_STORAGE:-}" ]; then echo "$TMPL_STORAGE"; return; fi
+  if [ -r "$cfg" ]; then
+    s="$(awk '
+      /^[^[:space:]#]/ { name = $2 }
+      /^[[:space:]]*content/ && name != "" {
+        n = split($2, a, ",")
+        for (i = 1; i <= n; i++) if (a[i] == "vztmpl") { print name; found = 1; exit }
+      }' "$cfg")"
+  fi
+  echo "${s:-local}"
+}
+
 pick_template() {
-  local arch ref
+  local arch ref tpl storage
   arch="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
-  ref="$(pveam list local 2>/dev/null \
+  storage="${TMPL_STORAGE:-$(pick_template_storage)}"
+  ref="$(pveam list "$storage" 2>/dev/null \
         | grep -oE "vztmpl/debian-1[23]-standard[^ ]*_${arch}\.tar\.zst" \
         | sort -rV | head -1 || true)"
   if [ -z "$ref" ]; then
-    msg_info "Kein passendes Debian-Template vorhanden – lade herunter"
-    pveam download local "debian-13-standard_${arch}.tar.zst" >/dev/null 2>&1 || true
-    ref="$(pveam list local 2>/dev/null \
+    msg_info "Kein passendes Debian-Template auf '$storage' – aktualisiere Katalog und lade herunter"
+    pveam update || msg_warn "pveam update fehlgeschlagen – versuche Download trotzdem"
+    # Exakter Katalogname (versionsbehaftet, z. B. debian-13-standard_13.0_amd64.tar.zst);
+    # ein nackter Name ohne Version matcht nicht sicher.
+    tpl="$(pveam available --section system 2>/dev/null \
+          | grep -oE "debian-1[23]-standard[^ ]*_${arch}\.tar\.zst" \
+          | sort -rV | head -1 || true)"
+    [ -n "$tpl" ] || die "Kein Debian-Template im pveam-Katalog gefunden (Arch: $arch). 'pveam available' prüfen"
+    pveam download "$storage" "$tpl" || die "pveam download $storage $tpl fehlgeschlagen (s. o.)"
+    ref="$(pveam list "$storage" 2>/dev/null \
           | grep -oE "vztmpl/debian-1[23]-standard[^ ]*_${arch}\.tar\.zst" \
           | sort -rV | head -1 || true)"
   fi
-  [ -n "$ref" ] || die "Kein Debian-Template gefunden (pveam download local …)"
-  echo "local:$ref"
+  [ -n "$ref" ] || die "Kein Debian-Template gefunden; Storage '$storage' auf content=vztmpl prüfen (pveam list $storage)"
+  echo "${storage}:$ref"
+}
+
+validate_install_inputs() {
+  local ok=1
+  in_range() { [[ "$2" =~ ^[0-9]+$ ]] && [ "$2" -ge "$3" ] && [ "$2" -le "$4" ]; }
+  in_range x "$CT_ID" 100 999999999       || { msg_error "Ungültige Container-ID (100-999999999): '$CT_ID'"; ok=0; }
+  in_range x "$CT_CORES" 1 64             || { msg_error "Ungültige Core-Zahl (1-64): '$CT_CORES'"; ok=0; }
+  in_range x "$CT_MEMORY" 128 1048576     || { msg_error "Ungültiges RAM-Limit (128-1048576 MB): '$CT_MEMORY'"; ok=0; }
+  in_range x "$CT_SWAP" 0 16384           || { msg_error "Ungültiger Swap (0-16384 MB): '$CT_SWAP'"; ok=0; }
+  in_range x "$CT_ROOTFS" 1 1024          || { msg_error "Ungültige Diskgröße (1-1024 GB): '$CT_ROOTFS'"; ok=0; }
+  in_range x "$WEB_PORT" 1 65535          || { msg_error "Ungültiger Port (1-65535): '$WEB_PORT'"; ok=0; }
+  [[ "$CT_HOSTNAME" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] && [ "${#CT_HOSTNAME}" -le 63 ] \
+    || { msg_error "Ungültiger Hostname: '$CT_HOSTNAME'"; ok=0; }
+  [[ "$CT_BRIDGE" =~ ^[A-Za-z0-9_.-]+$ ]] || { msg_error "Ungültiger Bridge-Name: '$CT_BRIDGE'"; ok=0; }
+  { [ -z "$CT_IP" ] || [ "$CT_IP" = "dhcp" ] \
+    || [[ "$CT_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$ ]] \
+    || [[ "$CT_IP" =~ ^[0-9A-Fa-f:]+/[0-9]{1,3}$ ]]; } \
+    || { msg_error "Ungültige IP (CIDR oder dhcp): '$CT_IP'"; ok=0; }
+  [[ "$UNPRIVILEGED" == 0 || "$UNPRIVILEGED" == 1 ]] || { msg_error "UNPRIVILEGED muss 0 oder 1 sein: '$UNPRIVILEGED'"; ok=0; }
+  [[ "$TZ_NAME" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] || { msg_error "Ungültige Zeitzone: '$TZ_NAME'"; ok=0; }
+  [[ -z "$API_TOKEN" || "$API_TOKEN" =~ ^[^[:space:]]+$ ]] || { msg_error "API-Token darf keine Leerzeichen enthalten"; ok=0; }
+  [[ "$SOURCE_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { msg_error "Ungültige Quell-Referenz: '$SOURCE_REF'"; ok=0; }
+  [ "$ok" -eq 1 ] || die "Eingaben ungültig – bitte korrigieren (--help)"
+}
+
+id_is_free() {
+  # pct: ct_status==missing und (falls vorhanden) qm kennt die ID nicht.
+  [ "$(ct_status "$1")" = "missing" ] || return 1
+  if command -v qm >/dev/null 2>&1; then
+    qm status "$1" >/dev/null 2>&1 && return 1
+  fi
+  return 0
+}
+
+check_storage_space() {
+  # Freiraum ueber die API (JSON, Feld "avail" in Bytes) statt Tabellen-
+  # Spaltenindex: ob pvesm-status-Datenzeilen (KiB)-Tokens tragen, ist
+  # versionsabhaengig. Nicht ermittelbar -> Warnung, kein Abbruch.
+  local storage=$1 avail_bytes need_bytes node
+  node="$(hostname 2>/dev/null)"
+  avail_bytes="$(pvesh get "/nodes/${node}/storage/${storage}/status" 2>/dev/null \
+    | grep -oE '"avail"[^0-9]*[0-9]+' | grep -oE '[0-9]+$' | head -1)"
+  [[ "$avail_bytes" =~ ^[0-9]+$ ]] || { msg_warn "Freiraum auf '$storage' nicht ermittelbar – ohne Prüfung weiter"; return 0; }
+  need_bytes=$(( CT_ROOTFS * 1073741824 ))
+  [ "$avail_bytes" -ge "$need_bytes" ] || die "Storage '$storage' hat nur $((avail_bytes/1073741824)) GB frei, benötigt werden ${CT_ROOTFS} GB (pvesm status prüfen)"
 }
 
 ct_status() {
@@ -305,20 +423,28 @@ do_status() {
   local ip
   ip="$(pct exec "$id" -- hostname -I 2>/dev/null | awk '{print $1}')"
   echo "IP: ${ip:-unbekannt}"
-  echo "Web-UI: http://${ip:-<ip>}:$WEB_PORT"
-  pct exec "$id" -- systemctl is-active domainradar-api 2>/dev/null || true
+  local port
+  port="$(pct exec "$id" -- sh -c 'sed -n "s/^DOMAINRADAR_PORT=//p" /opt/domainradar/.env 2>/dev/null | head -1' 2>/dev/null || true)"
+  echo "Web-UI: http://${ip:-<ip>}:${port:-$WEB_PORT}"
+  printf 'domainradar-api: '
+  pct exec "$id" -- systemctl is-active domainradar-api 2>/dev/null || echo "inaktiv/nicht erreichbar"
 }
 
 do_uninstall() {
   local id
   id="$(find_ct_by_hostname)"
   [ -n "$id" ] || die "Kein Container '$CT_HOSTNAME' vorhanden"
+  # Schutz gegen Verwechslung: Description muss DomainRadar ausweisen
+  # (pct create setzt sie); fremde Container werden nicht gelöscht.
+  if ! pct config "$id" 2>/dev/null | grep -qi '^description:.*domainradar'; then
+    die "Container $id ('$CT_HOSTNAME') sieht nicht nach DomainRadar aus (Description-Marker fehlt) – Abbruch. Manuell prüfen: pct config $id"
+  fi
   if [ "$ASSUME_YES" -ne 1 ]; then
     read -r -p "Container $id ($APP_NAME) wirklich löschen? [j/N] " reply
     case "$reply" in j|ja|J|Ja|YES|yes|y) ;; *) echo "Abbruch."; exit 0 ;; esac
   fi
   pct stop "$id" >/dev/null 2>&1 || true
-  pct destroy "$id" || die "Container $id konnte nicht gelöscht werden"
+  pct destroy "$id" --purge || die "Container $id konnte nicht gelöscht werden (HA/Backup-Verweise mit --purge entfernt)"
   msg_ok "Container $id gelöscht"
 }
 
@@ -326,6 +452,9 @@ do_install() {
   local existing ctid storage template
   existing="$(find_ct_by_hostname)"
   if [ -n "$existing" ]; then
+    if [ "$CT_ID_SET" -eq 1 ] && [ "$CT_ID" != "$existing" ]; then
+      die "Container '$CT_HOSTNAME' existiert bereits als $existing, aber --id $CT_ID wurde angegeben – bitte Hostname/ID korrigieren (nichts geändert)"
+    fi
     msg_info "Container '$CT_HOSTNAME' existiert bereits ($existing) – Update-Modus"
     MODE="update"
     CT_ID="$existing"
@@ -333,10 +462,13 @@ do_install() {
 
   ctid="${CT_ID:-$(next_free_ctid)}"
   CT_ID="$ctid"  # für on_error sichtbar
-  [[ "$ctid" =~ ^[0-9]+$ ]] || die "Ungültige Container-ID: '$ctid'"
-  [[ "$CT_ROOTFS" =~ ^[0-9]+$ ]] || die "Ungültige Diskgröße in GB: '$CT_ROOTFS'"
+  validate_install_inputs
+  if [ "$MODE" != "update" ]; then
+    id_is_free "$ctid" || die "Container-ID $ctid ist bereits belegt (pct/qm list prüfen oder --id wählen)"
+  fi
   storage="$(pick_storage)"
   [ -n "$storage" ] || die "Kein geeignetes Storage gefunden – bitte --storage <name> angeben"
+  check_storage_space "$storage"
   template="${CT_TEMPLATE:-$(pick_template)}"
 
   if [ "$MODE" = "update" ]; then
@@ -350,7 +482,7 @@ do_install() {
       --swap "$CT_SWAP" \
       --rootfs "${storage}:${CT_ROOTFS}" \
       --net0 "name=eth0,bridge=${CT_BRIDGE},ip=${CT_IP:-dhcp},firewall=0" \
-      --features "nesting=1,keyctl=1" \
+      --features "keyctl=1" \
       --unprivileged "$UNPRIVILEGED" \
       --onboot 1 \
       --start 1 \
@@ -362,38 +494,42 @@ do_install() {
   verify_ct_started "$ctid"
   wait_ct_network "$ctid"
 
-  msg_info "Lade Skripte"
+  msg_info "Lade Quellcode (Ref: $SOURCE_REF)"
   # Bewusst global (nicht `local`): die EXIT-Falle läuft erst nach dem Ende
   # dieser Funktion und würde eine lokale Variable nicht mehr sehen.
   STAGE_DIR="$(mktemp -d)"
   stage="$STAGE_DIR"
-  trap 'rm -rf "${STAGE_DIR:-}"' EXIT
+  trap cleanup_stage EXIT
+  trap 'cleanup_stage; exit 130' INT
+  trap 'cleanup_stage; exit 143' TERM
 
-  local ok=0
-  for base in "https://raw.githubusercontent.com/HatchetMan111/DomainRadar/main" \
-              "https://cdn.jsdelivr.net/gh/HatchetMan111/DomainRadar@main"; do
-    if wget -qLO "$stage/inner.sh" "$base/install/domainradar-inner.sh" 2>/dev/null; then
-      ok=1; break
-    fi
+  # EIN Tarball fuer Inner-Skript + Source (identischer Snapshot).
+  # Optional zusaetzlich absichern: DOMAINRADAR_SHA256=<hex> sha256sum -c.
+  local tarball="$stage/src.tar.gz" ok=0 url
+  for url in "https://codeload.github.com/HatchetMan111/DomainRadar/tar.gz/${SOURCE_REF}" \
+             "https://github.com/HatchetMan111/DomainRadar/archive/${SOURCE_REF}.tar.gz"; do
+    msg_info "Lade $url"
+    if wget --timeout=30 --tries=2 -O "$tarball" "$url"; then ok=1; break; fi
+    msg_warn "Download fehlgeschlagen: $url"
   done
-  [ "$ok" -eq 1 ] || die "Konnte domainradar-inner.sh nicht von GitHub laden"
-  grep -q "DOMAINRADAR-INNER-VERSION" "$stage/inner.sh" \
-    || die "Inner-Skript ohne Versions-Marker – CDN-Lag? Bitte erneut versuchen."
-
-  # Quelldateien als Tarball holen (ein Request statt vieler Einzelabrufe)
-  local tarball="$stage/src.tar.gz"
-  ok=0
-  for base in "https://codeload.github.com/HatchetMan111/DomainRadar/tar.gz/refs/heads/main" \
-              "https://github.com/HatchetMan111/DomainRadar/archive/refs/heads/main.tar.gz"; do
-    if wget -qO "$tarball" "$base" 2>/dev/null; then ok=1; break; fi
-  done
-  [ "$ok" -eq 1 ] || die "Konnte Quellcode nicht von GitHub laden"
+  [ "$ok" -eq 1 ] || die "Konnte Quellcode (Ref '$SOURCE_REF') nicht von GitHub laden"
+  if [ -n "${DOMAINRADAR_SHA256:-}" ]; then
+    printf '%s  %s\n' "$DOMAINRADAR_SHA256" "$tarball" | sha256sum -c - >/dev/null \
+      || die "SHA256-Prüfung des Quell-Tarballs fehlgeschlagen (DOMAINRADAR_SHA256)"
+    msg_ok "SHA256 geprüft"
+  fi
 
   msg_info "Übertrage Dateien in Container $ctid"
-  local work
-  work="$(mktemp -d)"
-  tar -xzf "$tarball" -C "$work" --strip-components=1 || die "Entpacken fehlgeschlagen"
-  rm -rf "$work/.git"
+  local work="$stage/work"
+  mkdir -p "$work"
+  tar -xzf "$tarball" --no-same-owner --no-same-permissions -C "$work" --strip-components=1 \
+    || die "Entpacken des Quell-Tarballs fehlgeschlagen"
+  [ -f "$work/install/domainradar-inner.sh" ] || die "Tarball ohne install/domainradar-inner.sh (Ref '$SOURCE_REF'?)"
+  cp "$work/install/domainradar-inner.sh" "$stage/inner.sh"
+  local marker
+  marker="$(grep -oE 'DOMAINRADAR-INNER-VERSION [0-9]+' "$stage/inner.sh" | awk '{print $2}' | tail -1)"
+  [ "$marker" = "$EXPECTED_INNER_VERSION" ] \
+    || die "Inner-Skript-Version passt nicht: erwartet $EXPECTED_INNER_VERSION, gefunden '${marker:-keine}' (Ref '$SOURCE_REF') – Outer und Inner aus derselben Version installieren"
 
   # pct push ist bei Verzeichnissen unzuverlaessig (legt das Ziel teils als
   # Datei an, teils bricht es ohne Zielverzeichnis ab). Deshalb deterministisch:
@@ -411,6 +547,7 @@ do_install() {
   if ! pct exec "$ctid" -- env \
       APP_PORT="$WEB_PORT" \
       INSTALL_OLLAMA="$INSTALL_OLLAMA" \
+      DOMAINRADAR_API_TOKEN="$API_TOKEN" \
       TZ="$TZ_NAME" \
       bash -c "set -o pipefail; bash /root/domainradar-inner.sh 2>&1 | tee /var/log/domainradar-setup.log"
   then
@@ -421,14 +558,19 @@ do_install() {
 
   if [ "$USE_CRON" -eq 1 ]; then
     msg_info "Richte cron statt systemd-Timern ein"
-    pct exec "$ctid" -- bash -c "for t in collect enrich classify changes; do systemctl disable --now domainradar-\$t.timer >/dev/null 2>&1 || true; done" || true
+    pct exec "$ctid" -- bash -c "for t in collect enrich classify changes; do systemctl disable --now domainradar-\$t.timer; done" \
+      || die "systemd-Timer konnten nicht deaktiviert werden – Cron-Modus wäre inkonsistent (Doppelstarts)"
     pct exec "$ctid" -- bash -c "cat > /etc/cron.d/domainradar <<'EOF'
 */5 * * * * domainradar /opt/domainradar/venv/bin/python -m domainradar.collector >> /var/log/domainradar.log 2>&1
 */10 * * * * domainradar /opt/domainradar/venv/bin/python -m domainradar.enricher >> /var/log/domainradar.log 2>&1
 0 3 * * * domainradar /opt/domainradar/venv/bin/python -m domainradar.classifier >> /var/log/domainradar.log 2>&1
 0 5 * * 1 domainradar /opt/domainradar/venv/bin/python -m domainradar.changes >> /var/log/domainradar.log 2>&1
 EOF
-chmod 644 /etc/cron.d/domainradar" || true
+chmod 644 /etc/cron.d/domainradar" || die "cron-Datei im Container konnte nicht geschrieben werden"
+  elif [ "$MODE" = "update" ]; then
+    # Frueherer --cron-Lauf darf nicht mit (vom Inner reaktivierten)
+    # systemd-Timern doppelt laufen:
+    pct exec "$ctid" -- rm -f /etc/cron.d/domainradar || true
   fi
 
   verify_installation "$ctid"
@@ -493,6 +635,14 @@ verify_installation() {
     die "Verifikation fehlgeschlagen"
   fi
 
+  if [ "$USE_CRON" -eq 1 ]; then
+    if pct exec "$id" -- grep -q "domainradar.collector" /etc/cron.d/domainradar 2>/dev/null; then
+      msg_ok "Cron-Zeitplan aktiv (/etc/cron.d/domainradar)"
+    else
+      die "Cron-Modus gewählt, aber /etc/cron.d/domainradar fehlt/unvollständig im Container"
+    fi
+    return 0
+  fi
   # Ohne aktive Timer passiert nach dem ersten Lauf nichts mehr
   local t active=0
   for t in collect enrich classify changes; do
@@ -504,12 +654,17 @@ verify_installation() {
   done
   if [ "$active" -eq 4 ]; then
     msg_ok "Alle 4 Zeitpläne aktiv (collect, enrich, classify, changes)"
+  else
+    die "Nur $active/4 systemd-Timer aktiv – Zeitpläne prüfen: pct exec $id -- systemctl list-timers 'domainradar-*'"
   fi
 }
 
 main() {
-  header
   parse_args "$@"
+  # Host-Log wirklich schreiben (on_error liest/tailt es).
+  : >>"$LOG_FILE" 2>/dev/null || LOG_FILE="/tmp/${APP_NAME}-install-$(date +%s).log"
+  exec > >(tee -a "$LOG_FILE") 2>&1
+  header
 
   # Werkzeuge zuerst prüfen – auch --status und --uninstall brauchen pct.
   # Ohne das würde `pct list | awk` mit 127 abbrechen, bevor die saubere
@@ -521,9 +676,22 @@ main() {
     uninstall) do_uninstall; exit 0 ;;
   esac
 
-  if [ "$INSTALL_OLLAMA" -eq 1 ]; then
-    msg_info "Ollama aktiv – Container wird leistungsfähiger dimensioniert"
-    CT_CORES=$HEAVY_CORES; CT_MEMORY=$HEAVY_RAM; CT_ROOTFS=$HEAVY_DISK
+  # Einzeiler-Instance-Sperre (nextid/pct create sind nicht reservierend)
+  if command -v flock >/dev/null 2>&1; then
+    # ACHTUNG: kein `exec 9>file 2>/dev/null` – ein Redirect an `exec`
+    # gilt permanent, stderr läge danach für immer auf /dev/null.
+    local lock_file="/run/lock/domainradar-install.lock"
+    [ -w /run/lock ] || lock_file="/tmp/domainradar-install.lock"
+    exec 9>"$lock_file"
+    flock -n 9 || die "Ein weiterer DomainRadar-Installer läuft bereits (Lock: $lock_file)"
+  fi
+  if [ "$INSTALL_OLLAMA" -eq 1 ] && [ "$MODE" = "update" ]; then
+    msg_warn "--ollama beim Update ändert keine CT-Ressourcen (explizit dimensionieren: --cores/--memory/--rootfs oder pct set)"
+  elif [ "$INSTALL_OLLAMA" -eq 1 ]; then
+    msg_info "Ollama aktiv – Container wird leistungsfähiger dimensioniert (explizite --cores/--memory/--rootfs bleiben erhalten)"
+    [ "$CORES_SET" -eq 1 ] || CT_CORES=$HEAVY_CORES
+    [ "$MEMORY_SET" -eq 1 ] || CT_MEMORY=$HEAVY_RAM
+    [ "$ROOTFS_SET" -eq 1 ] || CT_ROOTFS=$HEAVY_DISK
   fi
 
   do_install

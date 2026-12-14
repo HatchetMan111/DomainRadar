@@ -86,16 +86,19 @@ bash -c "$(wget -qLO - .../install/domainradar.sh)" -- --debug
 | `--no-ollama` | Ollama nicht installieren (Default) |
 | `--ollama` | Ollama installieren, Container hochdimensionieren |
 | `--debug` | `bash -x`, vollständige Fehlkette inkl. Container-Logs |
+| `--api-token <token>` | Bearer-Token für die API in die `.env` schreiben (Update-sicher) |
+| `--ref <ref>` | Branch/Tag/SHA für Quellcode + Inner-Script (Default `main`; Pinning empfohlen) |
 
 ### Umgebungsvariablen
 
 | Variable | Default | Bedeutung |
 |---|---|---|
-| `CTID` | nächste freie | Container-ID |
-| `CORES` / `RAM` / `DISK` | 2 / 2048 / 8 | Ressourcen |
-| `STORAGE` | `local-lvm` | Storage |
+| `CT_CORES` / `CT_MEMORY` / `CT_SWAP` / `CT_ROOTFS` | 2 / 2048 / 512 / 8 | Ressourcen (CLI-Flags `--cores` usw. haben Vorrang) |
 | `UNPRIVILEGED` | `1` | `0` nur bei UTS-Needed-Setups |
 | `TZ` | `Europe/Berlin` | Zeitzone im Container |
+| `DOMAINRADAR_REF` | `main` | Quell-Ref (Branch/Tag/SHA) für Inner-Script + Code; für Reproduzierbarkeit einen Tag/SHA pinnen (`--ref`) |
+| `DOMAINRADAR_SHA256` | *(leer)* | Erwartete SHA256 des Quell-Tarballs; wenn gesetzt, wird sie geprüft |
+| `DOMAINRADAR_API_TOKEN` | *(leer)* | Bearer-Token für die API; per `--api-token` setzen (sonst ist die UI im LAN offen) |
 
 ---
 
@@ -247,7 +250,7 @@ PYTHONPATH=src python3 -m pytest test/ -q   # 222 Unit-Tests
 |---|---|
 | Unit-Tests | **222 grün** (ctlog, collector, enricher, classifier, config, api, db) |
 | `harness/run.sh` | **26/26** – inkl. Pipeline gegen echte CT-Logs und Reboot-Nachweis |
-| `harness/installer-mock.sh` | **13/13** – mit `pct`/`pvesh`/`pveam`-Attrappen |
+| `harness/installer-mock.sh` | **37/37** – mit `pct`/`pveam`/`pvesm`/`pvesh`/`qm`-Attrappen |
 | `bash -n` + `shellcheck -S warning` | sauber, beide Skripte |
 | Frontend-Build aus frischem Tarball | `npm ci` + `npm run build` → 154 KB JS / 50 KB gzip |
 | `requirements.txt` in frischem venv | fastapi 0.115.6, uvicorn 0.32.1, cryptography 44.0.0 |
@@ -278,10 +281,11 @@ Das ist keine Formsache, sondern der Kern der Anwendung:
 - **API-Keys bleiben lokal.** Keys werden in der Datenbank gespeichert und maskiert
   an die Oberfläche ausgeliefert (`sk-or-…` → `sk**************t999`). Ein leer
   gelassenes Feld beim Speichern lässt den bestehenden Wert unverändert.
-- **Schreibzugriff optional absichern.** Mit `DOMAINRADAR_ADMIN_TOKEN` in der
-  `.env` verlangen `PUT /api/settings` und `POST /api/settings/test` den Header
-  `X-Admin-Token` (auf der Einstellungsseite eintragbar). Ohne Token bleibt der
-  bisherige LAN-offene Betrieb – empfohlen ist das Token, sobald weitere Personen
+- **API optional absichern.** Mit `DOMAINRADAR_API_TOKEN` in der `.env`
+  (der Installer setzt es per `--api-token <token>` und erhält es bei Updates)
+  verlangen alle `/api/*`-Requests den Header `Authorization: Bearer <token>`
+  (auf der Einstellungsseite eintragbar). Ohne Token bleibt der bisherige
+  LAN-offene Betrieb – empfohlen ist das Token, sobald weitere Personen
   ins Netz kommen.
 - **Datensparsamkeit.** Von Impressumsdaten wird nur Firmenname und Rechtsform
   gespeichert. Adresse, Telefon und E-Mail werden **nicht** erfasst.

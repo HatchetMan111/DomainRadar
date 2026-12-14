@@ -12,7 +12,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
+cd "$ROOT" || exit 1
 
 PASS=0
 FAIL=0
@@ -200,7 +200,7 @@ sleep 1
 if start_api; then
   ok "API nach Neustart wieder erreichbar"
   code=$(curl -s -o /dev/null -w '%{http_code}' -m 4 http://127.0.0.1:8479/)
-  [ "$code" = "200" ] && ok "Web-UI nach Neustart → 200" || bad "Web-UI nach Neustart → $code"
+  if [ "$code" = "200" ]; then ok "Web-UI nach Neustart → 200"; else bad "Web-UI nach Neustart → $code"; fi
   total=$(curl -s -m 4 http://127.0.0.1:8479/api/stats | python3 -c "import json,sys;print(json.load(sys.stdin)['total_domains'])" 2>/dev/null)
   if [ "${total:-0}" -ge "${NDOM:-0}" ] && [ "${total:-0}" -gt 0 ]; then
     ok "Daten über Neustart erhalten ($total Domains)"

@@ -46,7 +46,7 @@ chmod +x "$INSTALLER"
 
 # Zustand, den die Attrappen untereinander teilen
 export MOCK_STATE="$MOCK/state"
-: > "$MOCK_STATE"
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
 
 # Storage-Config wie auf einem echten PVE-Host: nur local-lvm darf rootdir
 export PVE_STORAGE_CFG="$MOCK/storage.cfg"
@@ -75,9 +75,13 @@ case "$cmd" in
     fi
     ;;
   status)
-    # Realistisches Verhalten: Config fehlt -> Fehlermeldung auf stderr, exit 2
-    if [ -f "${MOCK_STATE}.missing" ]; then
-      echo "Configuration file 'nodes/mock/lxc/250.conf' does not exist" >&2
+    # Realistisches Verhalten: Config fehlt -> Fehlermeldung auf stderr, exit 2.
+    # Existiert nur, wenn per pct create angelegt (created-State) oder simuliert vorhanden.
+    exists=0
+    grep -qx "${2:-}" "${MOCK_STATE}.created" 2>/dev/null && exists=1
+    if [ "${2:-}" = "250" ] && [ "${MOCK_HAVE_CT:-0}" = "1" ]; then exists=1; fi
+    if [ "$exists" -eq 0 ] || [ -f "${MOCK_STATE}.missing" ]; then
+      echo "Configuration file 'nodes/mock/lxc/${2:-250}.conf' does not exist" >&2
       exit 2
     fi
     # exit 2, sobald der Container gestoppt ist
@@ -89,14 +93,13 @@ case "$cmd" in
     ;;
   config)
     echo "hostname: domainradar"
+    echo "description: domainradar - Radar fuer neue .de-Domains"
     ;;
   exec)
     shift
     # pct exec <id> -- <cmd...> | pct exec <id> -- env ... bash
-    sub="${1:-}"
-    case "$sub" in
-      --) shift ;;
-    esac
+    shift   # VMID verwerfen (fehlte frueher: sub war die VMID, kein Case matchte)
+    [ "${1:-}" = "--" ] && shift
     case "${1:-}" in
       hostname) echo "192.168.178.250" ;;
       getent) exit 0 ;;
@@ -157,6 +160,7 @@ case "$cmd" in
       echo "unable to parse volume ID '${rootfs}'" >&2
       exit 1
     fi
+    echo "${2:-}" >> "${MOCK_STATE}.created"
     exit 0
     ;;
   set)
@@ -187,7 +191,9 @@ cat > "$MOCK/bin/pveam" <<'MOCK'
 #!/usr/bin/env bash
 echo "pveam $*" >> "$MOCK_STATE"
 if [ "${1:-}" = "list" ]; then
-  echo "local:vztmpl/debian-13-standard_13.0_amd64.tar.zst"
+  echo "${2:-local}:vztmpl/debian-13-standard_13.0_amd64.tar.zst"
+elif [ "${1:-}" = "available" ]; then
+  echo "system debian-13-standard_13.0_amd64.tar.zst"
 fi
 exit 0
 MOCK
@@ -200,6 +206,11 @@ for a in "$@"; do
   case "$a" in
     /cluster/nextid)
       echo "106"
+      exit 0
+      ;;
+    */status)
+      # Storage-Status-JSON wie die echte API (avail in Bytes, grosszuegig)
+      echo '{"total":214748364800,"avail":204800000000,"used":10485760000}'
       exit 0
       ;;
     */storage|*/storage/*)
@@ -230,9 +241,10 @@ if [ -n "$out" ]; then
   case "$*" in
     *tar.gz*)
       tmp="$(mktemp -d)"
-      mkdir -p "$tmp/src" "$tmp/web" "$tmp/systemd"
-      echo "x" > "$tmp/requirements.txt"
-      tar -czf "$out" -C "$tmp" . 2>/dev/null
+      mkdir -p "$tmp/DomainRadar-main/src" "$tmp/DomainRadar-main/web" "$tmp/DomainRadar-main/systemd" "$tmp/DomainRadar-main/install"
+      echo "x" > "$tmp/DomainRadar-main/requirements.txt"
+      printf '#!/usr/bin/env bash\n# DOMAINRADAR-INNER-VERSION 5\nexit 0\n' > "$tmp/DomainRadar-main/install/domainradar-inner.sh"
+      tar -czf "$out" -C "$tmp" DomainRadar-main 2>/dev/null
       rm -rf "$tmp"
       ;;
     *)
@@ -244,6 +256,12 @@ if [ -n "$out" ]; then
   esac
 fi
 exit 0
+MOCK
+
+cat > "$MOCK/bin/qm" <<'MOCK'
+#!/usr/bin/env bash
+echo "qm $*" >> "$MOCK_STATE"
+exit 1   # soll "VM existiert nicht" bedeuten
 MOCK
 
 chmod +x "$MOCK/bin/"*
@@ -294,7 +312,7 @@ fi
 
 # ── 4. Argumente kommen an ───────────────────────────────────────────────────
 echo "== Argumente =="
-: > "$MOCK_STATE"
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
 bash "$INSTALLER" --id 250 --memory 8192 --cores 4 --port 9000 >/dev/null 2>&1 || true
 if grep -q "create 250" "$MOCK_STATE"; then
   ok "--id 250 wird verwendet"
@@ -320,7 +338,7 @@ else
   bad "--rootfs falsch: $(grep -o -- '--rootfs [^ ]*' "$MOCK_STATE" | head -1)"
 fi
 
-: > "$MOCK_STATE"
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
 bash "$INSTALLER" --id 251 --storage local --rootfs 20 >/dev/null 2>&1 || true
 if grep -q -- "--rootfs local:20" "$MOCK_STATE"; then
   ok "--storage/--rootfs werden durchgereicht"
@@ -328,7 +346,7 @@ else
   bad "--storage/--rootfs nicht durchgereicht: $(grep -o -- '--rootfs [^ ]*' "$MOCK_STATE" | head -1)"
 fi
 
-: > "$MOCK_STATE"
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
 OUT_S="$(bash "$INSTALLER" --id 252 --storage gibt-es-nicht 2>&1 || true)"
 if echo "$OUT_S" | grep -q "existiert nicht"; then
   ok "Unbekanntes --storage wird sauber abgelehnt"
@@ -338,7 +356,7 @@ fi
 
 # ── 5. onboot und nextid ─────────────────────────────────────────────────────
 echo "== Container-Konfiguration =="
-: > "$MOCK_STATE"
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
 bash "$INSTALLER" --id 250 >/dev/null 2>&1 || true
 if grep -q -- "--onboot 1" "$MOCK_STATE"; then
   ok "onboot=1 gesetzt"
@@ -351,7 +369,7 @@ else
   ok "--id 250 überspringt nextid korrekt"
 fi
 
-: > "$MOCK_STATE"
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
 bash "$INSTALLER" >/dev/null 2>&1 || true
 if grep -q "create 106" "$MOCK_STATE"; then
   ok "ohne --id wird die nächste freie ID (106) verwendet"
@@ -366,7 +384,7 @@ fi
 
 # ── 6. Vorhandener Container: --update/--status finden ihn am Hostnamen ──────
 echo "== Update/Status bei vorhandenem Container =="
-: > "$MOCK_STATE"
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
 OUT_U="$(MOCK_HAVE_CT=1 bash "$INSTALLER" --update 2>&1 || true)"
 if echo "$OUT_U" | grep -q "Update-Modus"; then
   ok "--update erkennt vorhandenen Container am Hostnamen"
@@ -400,7 +418,7 @@ fi
 
 # ── 6b. Gestoppter Container: --update startet ihn (Regression pipefail) ────
 echo "== Update bei gestopptem Container =="
-: > "$MOCK_STATE"
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
 : > "$MOCK_STATE.stopped"
 OUT_SU="$(MOCK_HAVE_CT=1 bash "$INSTALLER" --update 2>&1 || true)"
 if echo "$OUT_SU" | grep -q "starte ihn"; then
@@ -422,7 +440,7 @@ rm -f "$MOCK_STATE.stopped"
 
 # ── 6c. Container-Konfiguration fehlt: klare Meldung, kein Startversuch ──────
 echo "== Update bei fehlender CT-Konfiguration =="
-: > "$MOCK_STATE"
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
 : > "$MOCK_STATE.missing"
 OUT_M="$(MOCK_HAVE_CT=1 bash "$INSTALLER" --update 2>&1 || true)"
 if echo "$OUT_M" | grep -q "existiert nicht"; then
@@ -439,7 +457,7 @@ rm -f "$MOCK_STATE.missing"
 
 # ── 6d. Frisch-Install: Payload als Tarball pushen + im Container entpacken ───
 echo "== Payload-Transfer per Tarball (Frischinstall) =="
-: > "$MOCK_STATE"
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
 bash "$INSTALLER" --id 250 >/dev/null 2>&1 || true
 if grep -q "mkdir -p /root/domainradar-src" "$MOCK_STATE"; then
   ok "mkdir -p /root/domainradar-src wird im Container ausgeführt"
@@ -462,6 +480,35 @@ if grep -qE "pct push 250 .* /root/domainradar-src/(src|web|systemd)$" "$MOCK_ST
   bad "Verzeichnis-Push auf /root/domainradar-src/<dir> ist noch aktiv"
 else
   ok "kein pct push von Verzeichnissen mehr"
+fi
+
+# ── 7. Eingabevalidierung + belegte ID ───────────────────────────────────────
+echo "== Eingabevalidierung =="
+OUT_P="$(bash "$INSTALLER" --id 260 --port 99999 2>&1 || true)"
+if echo "$OUT_P" | grep -q "Ungültiger Port"; then ok "--port 99999 wird abgelehnt"; else bad "--port 99999 nicht erkannt: $OUT_P"; fi
+OUT_I="$(bash "$INSTALLER" --id 50 2>&1 || true)"
+if echo "$OUT_I" | grep -q "100-999999999"; then ok "--id 50 (außerhalb 100..999999999) wird abgelehnt"; else bad "--id 50 nicht erkannt: $OUT_I"; fi
+
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
+bash "$INSTALLER" --id 250 >/dev/null 2>&1 || true
+: > "$MOCK_STATE"
+OUT_OCC="$(bash "$INSTALLER" --id 250 2>&1 || true)"
+if echo "$OUT_OCC" | grep -q "bereits belegt"; then ok "Belegte --id 250 wird vor pct create abgelehnt"; else bad "Belegte ID nicht erkannt: $OUT_OCC"; fi
+if grep -q "pct create" "$MOCK_STATE"; then bad "pct create wurde trotz belegter ID aufgerufen"; else ok "kein pct create bei belegter ID"; fi
+
+# ── 8. Inner-Statik: Secret-Erhalt vor Cleanup + API-Restart ─────────────────
+echo "== Inner-Skript (statisch) =="
+LN_READ="$(grep -n 'EXISTING_OPENROUTER_KEY="$(grep' "$ROOT/install/domainradar-inner.sh" | head -1 | cut -d: -f1)"
+LN_RM="$(grep -n 'for entry in src web systemd' "$ROOT/install/domainradar-inner.sh" | head -1 | cut -d: -f1)"
+if [ -n "$LN_READ" ] && [ -n "$LN_RM" ] && [ "$LN_READ" -lt "$LN_RM" ]; then
+  ok "Inner liest Secrets VOR dem Cleanup (Update erhält .env-Werte)"
+else
+  bad "Inner-Secret-Reihenfolge falsch (read=$LN_READ rm=$LN_RM)"
+fi
+if grep -q "systemctl restart domainradar-api.service" "$ROOT/install/domainradar-inner.sh"; then
+  ok "Inner startet die API beim Update neu (restart statt enable --now)"
+else
+  bad "Inner-API-Neustart fehlt"
 fi
 
 echo
