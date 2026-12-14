@@ -210,7 +210,8 @@ for a in "$@"; do
       ;;
     */status)
       # Storage-Status-JSON wie die echte API (avail in Bytes, grosszuegig)
-      echo '{"total":214748364800,"avail":204800000000,"used":10485760000}'
+      if [ "${MOCK_PVESH_STATUS_FAIL:-0}" = "1" ]; then exit 1; fi
+      printf '{\n  "total" : 214748364800,\n  "avail" : 204800000000,\n  "used" : 10485760000\n}\n'
       exit 0
       ;;
     */storage|*/storage/*)
@@ -510,6 +511,13 @@ if grep -q "systemctl restart domainradar-api.service" "$ROOT/install/domainrada
 else
   bad "Inner-API-Neustart fehlt"
 fi
+
+# ── 9. Freiraum-Check darf bei pvesh-Fehler NICHT abbrechen (Real-Host-Bug) ───
+echo "== Freiraum-Check graceful =="
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
+OUT_SP="$(MOCK_PVESH_STATUS_FAIL=1 bash "$INSTALLER" --id 262 2>&1 || true)"
+if echo "$OUT_SP" | grep -q "Freiraum auf 'local-lvm' nicht ermittelbar"; then ok "pvesh-Fehler im Freiraum-Check -> nur Warnung"; else bad "pvesh-Fehler nicht graceful behandelt: $OUT_SP"; fi
+if grep -q "create 262" "$MOCK_STATE"; then ok "Installation läuft trotz pvesh-Fehler weiter (pct create erreicht)"; else bad "pct create 262 fehlt nach pvesh-Fehler"; fi
 
 echo
 echo "-----------------------------------------"

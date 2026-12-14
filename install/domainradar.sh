@@ -358,8 +358,13 @@ check_storage_space() {
   # versionsabhaengig. Nicht ermittelbar -> Warnung, kein Abbruch.
   local storage=$1 avail_bytes need_bytes node
   node="$(hostname 2>/dev/null)"
-  avail_bytes="$(pvesh get "/nodes/${node}/storage/${storage}/status" 2>/dev/null \
-    | grep -oE '"avail"[^0-9]*[0-9]+' | grep -oE '[0-9]+$' | head -1)"
+  # || true ist PFLICHT: mit pipefail wuerde ein leeres/fehlerhaftes pvesh
+  # (grep ohne Treffer = Exit 1, head-SIGPIPE) sonst per ERR-Trap die ganze
+  # Installation abbrechen, statt in den Warn-Pfad unten zu fallen.
+  # tr -d whitespace macht das Parsing gegen pretty-JSON robust.
+  avail_bytes="$(pvesh get "/nodes/${node}/storage/${storage}/status" --output-format json 2>/dev/null \
+    | tr -d '[:space:]' \
+    | grep -oE '"avail"[^0-9]*[0-9]+' | grep -oE '[0-9]+$' | head -n 1 || true)"
   [[ "$avail_bytes" =~ ^[0-9]+$ ]] || { msg_warn "Freiraum auf '$storage' nicht ermittelbar – ohne Prüfung weiter"; return 0; }
   need_bytes=$(( CT_ROOTFS * 1073741824 ))
   [ "$avail_bytes" -ge "$need_bytes" ] || die "Storage '$storage' hat nur $((avail_bytes/1073741824)) GB frei, benötigt werden ${CT_ROOTFS} GB (pvesm status prüfen)"

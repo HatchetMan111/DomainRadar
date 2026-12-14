@@ -250,7 +250,7 @@ PYTHONPATH=src python3 -m pytest test/ -q   # 222 Unit-Tests
 |---|---|
 | Unit-Tests | **222 grün** (ctlog, collector, enricher, classifier, config, api, db) |
 | `harness/run.sh` | **26/26** – inkl. Pipeline gegen echte CT-Logs und Reboot-Nachweis |
-| `harness/installer-mock.sh` | **37/37** – mit `pct`/`pveam`/`pvesm`/`pvesh`/`qm`-Attrappen |
+| `harness/installer-mock.sh` | **39/39** – mit `pct`/`pveam`/`pvesm`/`pvesh`/`qm`-Attrappen |
 | `bash -n` + `shellcheck -S warning` | sauber, beide Skripte |
 | Frontend-Build aus frischem Tarball | `npm ci` + `npm run build` → 154 KB JS / 50 KB gzip |
 | `requirements.txt` in frischem venv | fastapi 0.115.6, uvicorn 0.32.1, cryptography 44.0.0 |
