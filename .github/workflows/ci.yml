@@ -44,10 +44,10 @@ jobs:
           bash -n harness/installer-mock.sh
 
       - name: shellcheck
-        uses: ludeeus/action-shellcheck@v2
+        uses: ludeeus/action-shellcheck@2.0.0
         with:
           severity: warning
-          files: install/*.sh harness/*.sh
+          scandir: "."
 
       - name: Installer mock test
         run: bash harness/installer-mock.sh
