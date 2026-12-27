@@ -276,12 +276,12 @@ if bash -n "$ROOT/install/domainradar-inner.sh"; then ok "Inner-Skript Syntax"; 
 # ── 2. Hilfe ─────────────────────────────────────────────────────────────────
 echo "== Hilfe =="
 HELP="$(bash "$INSTALLER" --help 2>&1)"
-if echo "$HELP" | grep -q "raw.githubusercontent.com/HatchetMan111/DomainRadar/main"; then
+if grep -q "raw.githubusercontent.com/HatchetMan111/DomainRadar/main" <<< "$HELP"; then
   ok "Einzeiler zeigt auf das richtige Repo"
 else
   bad "Einzeiler-URL falsch"
 fi
-if echo "$HELP" | grep -q "set -Eeuo pipefail"; then
+if grep -q "set -Eeuo pipefail" <<< "$HELP"; then
   bad "Hilfe zeigt Code statt Text"
 else
   ok "Hilfe endet vor dem Code"
@@ -290,7 +290,7 @@ fi
 # ── 3. Fehlermeldung ohne Proxmox ────────────────────────────────────────────
 echo "== Fehlerpfad =="
 OUT="$(PATH=/usr/bin:/bin bash "$INSTALLER" --status 2>&1 || true)"
-if echo "$OUT" | grep -q "Fehlende Werkzeuge"; then
+if grep -q "Fehlende Werkzeuge" <<< "$OUT"; then
   ok "Klare Meldung statt Stacktrace"
 else
   bad "Unklare Fehlermeldung: $OUT"
@@ -299,13 +299,13 @@ fi
 # ── 3b. Beide Aufruf-Formen ─────────────────────────────────────────────────
 echo "== Aufruf-Formen =="
 OUT2="$(bash -c "bash \"$INSTALLER\" --update" 2>&1 || true)"
-if echo "$OUT2" | grep -q "Unbekannte Option"; then
+if grep -q "Unbekannte Option" <<< "$OUT2"; then
   bad "Form '--update' (als \$0) wird nicht erkannt"
 else
   ok "Form '--update' (als \$0) wird erkannt"
 fi
 OUT3="$(bash -c "bash \"$INSTALLER\" -- --update" 2>&1 || true)"
-if echo "$OUT3" | grep -q "Unbekannte Option"; then
+if grep -q "Unbekannte Option" <<< "$OUT3"; then
   bad "Form '-- --update' wird nicht erkannt"
 else
   ok "Form '-- --update' wird erkannt"
@@ -349,7 +349,7 @@ fi
 
 : > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
 OUT_S="$(bash "$INSTALLER" --id 252 --storage gibt-es-nicht 2>&1 || true)"
-if echo "$OUT_S" | grep -q "existiert nicht"; then
+if grep -q "existiert nicht" <<< "$OUT_S"; then
   ok "Unbekanntes --storage wird sauber abgelehnt"
 else
   bad "Unbekanntes --storage nicht erkannt: $OUT_S"
@@ -387,7 +387,7 @@ fi
 echo "== Update/Status bei vorhandenem Container =="
 : > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
 OUT_U="$(MOCK_HAVE_CT=1 bash "$INSTALLER" --update 2>&1 || true)"
-if echo "$OUT_U" | grep -q "Update-Modus"; then
+if grep -q "Update-Modus" <<< "$OUT_U"; then
   ok "--update erkennt vorhandenen Container am Hostnamen"
 else
   bad "--update erkennt Container nicht: $OUT_U"
@@ -404,14 +404,14 @@ else
 fi
 
 OUT_ST="$(MOCK_HAVE_CT=1 bash "$INSTALLER" --status 2>&1 || true)"
-if echo "$OUT_ST" | grep -q "Container: 250"; then
+if grep -q "Container: 250" <<< "$OUT_ST"; then
   ok "--status meldet Container 250"
 else
   bad "--status findet Container nicht: $OUT_ST"
 fi
 
 OUT_NO="$(bash "$INSTALLER" --status 2>&1 || true)"
-if echo "$OUT_NO" | grep -q "Kein Container"; then
+if grep -q "Kein Container" <<< "$OUT_NO"; then
   ok "--status ohne Container meldet sauber"
 else
   bad "--status ohne Container: $OUT_NO"
@@ -422,7 +422,7 @@ echo "== Update bei gestopptem Container =="
 : > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
 : > "$MOCK_STATE.stopped"
 OUT_SU="$(MOCK_HAVE_CT=1 bash "$INSTALLER" --update 2>&1 || true)"
-if echo "$OUT_SU" | grep -q "starte ihn"; then
+if grep -q "starte ihn" <<< "$OUT_SU"; then
   ok "--update startet gestoppten Container automatisch"
 else
   bad "--update startet gestoppten Container nicht: $OUT_SU"
@@ -432,7 +432,7 @@ if grep -q "pct start 250" "$MOCK_STATE"; then
 else
   bad "pct start 250 fehlt im Zustandslog"
 fi
-if echo "$OUT_SU" | grep -q "Installationsfehler"; then
+if grep -q "Installationsfehler" <<< "$OUT_SU"; then
   bad "--update mit gestopptem CT bricht mit Installationsfehler ab: $OUT_SU"
 else
   ok "--update mit gestopptem CT läuft fehlerfrei durch (kein ERR-Trap)"
@@ -444,12 +444,12 @@ echo "== Update bei fehlender CT-Konfiguration =="
 : > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
 : > "$MOCK_STATE.missing"
 OUT_M="$(MOCK_HAVE_CT=1 bash "$INSTALLER" --update 2>&1 || true)"
-if echo "$OUT_M" | grep -q "existiert nicht"; then
+if grep -q "existiert nicht" <<< "$OUT_M"; then
   ok "--update meldet fehlende Container-Konfiguration klar"
 else
   bad "--update erkennt fehlende Config nicht: $OUT_M"
 fi
-if echo "$OUT_M" | grep -q "starte ihn"; then
+if grep -q "starte ihn" <<< "$OUT_M"; then
   bad "--update versucht bei fehlender Config trotzdem zu starten: $OUT_M"
 else
   ok "--update startet bei fehlender Config nicht"
@@ -486,15 +486,15 @@ fi
 # ── 7. Eingabevalidierung + belegte ID ───────────────────────────────────────
 echo "== Eingabevalidierung =="
 OUT_P="$(bash "$INSTALLER" --id 260 --port 99999 2>&1 || true)"
-if echo "$OUT_P" | grep -q "Ungültiger Port"; then ok "--port 99999 wird abgelehnt"; else bad "--port 99999 nicht erkannt: $OUT_P"; fi
+if grep -q "Ungültiger Port" <<< "$OUT_P"; then ok "--port 99999 wird abgelehnt"; else bad "--port 99999 nicht erkannt: $OUT_P"; fi
 OUT_I="$(bash "$INSTALLER" --id 50 2>&1 || true)"
-if echo "$OUT_I" | grep -q "100-999999999"; then ok "--id 50 (außerhalb 100..999999999) wird abgelehnt"; else bad "--id 50 nicht erkannt: $OUT_I"; fi
+if grep -q "100-999999999" <<< "$OUT_I"; then ok "--id 50 (außerhalb 100..999999999) wird abgelehnt"; else bad "--id 50 nicht erkannt: $OUT_I"; fi
 
 : > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
 bash "$INSTALLER" --id 250 >/dev/null 2>&1 || true
 : > "$MOCK_STATE"
 OUT_OCC="$(bash "$INSTALLER" --id 250 2>&1 || true)"
-if echo "$OUT_OCC" | grep -q "bereits belegt"; then ok "Belegte --id 250 wird vor pct create abgelehnt"; else bad "Belegte ID nicht erkannt: $OUT_OCC"; fi
+if grep -q "bereits belegt" <<< "$OUT_OCC"; then ok "Belegte --id 250 wird vor pct create abgelehnt"; else bad "Belegte ID nicht erkannt: $OUT_OCC"; fi
 if grep -q "pct create" "$MOCK_STATE"; then bad "pct create wurde trotz belegter ID aufgerufen"; else ok "kein pct create bei belegter ID"; fi
 
 # ── 8. Inner-Statik: Secret-Erhalt vor Cleanup + API-Restart ─────────────────
@@ -516,7 +516,7 @@ fi
 echo "== Freiraum-Check graceful =="
 : > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
 OUT_SP="$(MOCK_PVESH_STATUS_FAIL=1 bash "$INSTALLER" --id 262 2>&1 || true)"
-if echo "$OUT_SP" | grep -q "Freiraum auf 'local-lvm' nicht ermittelbar"; then ok "pvesh-Fehler im Freiraum-Check -> nur Warnung"; else bad "pvesh-Fehler nicht graceful behandelt: $OUT_SP"; fi
+if grep -q "Freiraum auf 'local-lvm' nicht ermittelbar" <<< "$OUT_SP"; then ok "pvesh-Fehler im Freiraum-Check -> nur Warnung"; else bad "pvesh-Fehler nicht graceful behandelt: $OUT_SP"; fi
 if grep -q "create 262" "$MOCK_STATE"; then ok "Installation läuft trotz pvesh-Fehler weiter (pct create erreicht)"; else bad "pct create 262 fehlt nach pvesh-Fehler"; fi
 
 echo

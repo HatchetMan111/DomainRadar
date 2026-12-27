@@ -8,6 +8,7 @@ fastapi==0.115.6
 uvicorn[standard]==0.32.1
 cryptography==44.0.0
 requests==2.32.3
+httpx==0.28.1  # von starlette/fastapi TestClient für die Tests benötigt
 
 # Optional: Rate-Limiting für die API (ab v0.2 empfohlen)
 # slowapi==0.1.9

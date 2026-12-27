@@ -243,7 +243,8 @@ next_free_ctid() {
 pick_storage() {
   # 1) explizit per --storage vorgegeben → Existenz gegen pvesm prüfen
   if [ -n "$CT_STORAGE" ]; then
-    if pvesm status 2>/dev/null | awk '{print $1}' | grep -qx -- "$CT_STORAGE"; then
+    pvesm_names="$(pvesm status 2>/dev/null | awk '{print $1}')"
+    if grep -qx -- "$CT_STORAGE" <<< "$pvesm_names"; then
       echo "$CT_STORAGE"
       return
     fi
@@ -441,7 +442,7 @@ do_uninstall() {
   [ -n "$id" ] || die "Kein Container '$CT_HOSTNAME' vorhanden"
   # Schutz gegen Verwechslung: Description muss DomainRadar ausweisen
   # (pct create setzt sie); fremde Container werden nicht gelöscht.
-  if ! pct config "$id" 2>/dev/null | grep -qi '^description:.*domainradar'; then
+  if ! grep -qi '^description:.*domainradar' <<< "$(pct config "$id" 2>/dev/null)"; then
     die "Container $id ('$CT_HOSTNAME') sieht nicht nach DomainRadar aus (Description-Marker fehlt) – Abbruch. Manuell prüfen: pct config $id"
   fi
   if [ "$ASSUME_YES" -ne 1 ]; then

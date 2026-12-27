@@ -72,7 +72,7 @@ for entry in src web systemd requirements.txt .env; do
 done
 mkdir -p "$APP_DIR"/{src,web,data}
 [ -d /root/domainradar-src ] || { msg_error "/root/domainradar-src fehlt – Payload nicht übertragen?"; exit 1; }
-cp -r /root/domainradar-src/. "$APP_DIR"/
+cp -R /root/domainradar-src/. "$APP_DIR"/
 
 msg_info "Python-Umgebung"
 python3 -m venv "$APP_DIR/venv"

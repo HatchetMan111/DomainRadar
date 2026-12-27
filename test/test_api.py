@@ -14,7 +14,17 @@ from domainradar.db import Database
 
 
 @pytest.fixture
-def client(tmp_path):
+def client(tmp_path, monkeypatch):
+    # SPA-Fallback testen, ohne auf einen echten Frontend-Build (web/dist)
+    # angewiesen zu sein: minimales index.html in einem Temp-Verzeichnis.
+    web_dist = tmp_path / "web-dist"
+    web_dist.mkdir()
+    (web_dist / "index.html").write_text(
+        '<!doctype html><html><body><div id="root"></div></body></html>',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DOMAINRADAR_WEB", str(web_dist))
+
     db_path = tmp_path / "api.db"
     db = Database(db_path)
     db.insert_domains(
