@@ -66,6 +66,7 @@ USE_CRON=0
 INSTALL_OLLAMA=0
 DEBUG=0
 ASSUME_YES=0
+NON_INTERACTIVE=0
 
 API_TOKEN="${DOMAINRADAR_API_TOKEN:-}"
 CT_ID_SET=0; CORES_SET=0; MEMORY_SET=0; ROOTFS_SET=0
@@ -154,6 +155,7 @@ Optionen:
   --cron                  Zeitplaene per cron statt systemd-Timern
   --update|--status|--uninstall   Betriebsmodi
   --yes|-y                Rueckfragen (Uninstall) ueberspringen
+  --non-interactive       Keine Rueckfragen/Abfragen (Defaults + Flags; fuer Skripte)
   --debug                 bash -x
   --help|-h               Diese Hilfe
 EOF
@@ -197,6 +199,7 @@ parse_args() {
       --ollama)         INSTALL_OLLAMA=1; args=("${args[@]:1}") ;;
       --no-ollama)      INSTALL_OLLAMA=0; args=("${args[@]:1}") ;;
       --yes|-y)         ASSUME_YES=1; args=("${args[@]:1}") ;;
+      --non-interactive) NON_INTERACTIVE=1; ASSUME_YES=1; args=("${args[@]:1}") ;;
       --debug)          DEBUG=1; args=("${args[@]:1}") ;;
       --help|-h)        usage ;;
       *)                die "Unbekannte Option: ${args[0]} (--help für Hilfe)" ;;
@@ -400,6 +403,48 @@ validate_install_inputs() {
   [ "$ok" -eq 1 ] || die "Eingaben ungültig – bitte korrigieren (--help)"
 }
 
+prompt_value() {
+  # Fragt im Terminal mit Default ab und wiederholt bei ungültigem Muster.
+  # Ergebnis steht in PROMPT_RESULT (keine Subshell, damit read am TTY bleibt).
+  local label=$1 default=$2 pattern=$3 value
+  while :; do
+    read -r -p "${label} [${default}]: " value || value=""
+    value="${value:-$default}"
+    if [[ "$value" =~ $pattern ]]; then PROMPT_RESULT="$value"; return 0; fi
+    msg_warn "Ungültige Eingabe '$value' – bitte erneut."
+  done
+}
+
+prompt_install_settings() {
+  # Nur bei TTY und ohne --non-interactive: ID, CPU, RAM, Disk, unprivileged
+  # und optionale statische IP abfragen (Enter = Default/Flag-Wert).
+  local default_id=$1
+  echo "Interaktive Einrichtung – Enter übernimmt den Wert in Klammern."
+  if [ "$CT_ID_SET" -eq 0 ]; then
+    prompt_value "Container-ID (100-999999999)" "$default_id" '^[0-9]{3,9}$'
+    CT_ID="$PROMPT_RESULT"
+    CT_ID_SET=1
+  fi
+  if [ "$CORES_SET" -eq 0 ]; then
+    prompt_value "vCPU-Kerne (1-64)" "$CT_CORES" '^[0-9]{1,2}$'
+    CT_CORES="$PROMPT_RESULT"
+  fi
+  if [ "$MEMORY_SET" -eq 0 ]; then
+    prompt_value "RAM in MB (128-1048576)" "$CT_MEMORY" '^[0-9]{3,7}$'
+    CT_MEMORY="$PROMPT_RESULT"
+  fi
+  if [ "$ROOTFS_SET" -eq 0 ]; then
+    prompt_value "Disk in GB (1-1024)" "$CT_ROOTFS" '^[0-9]{1,4}$'
+    CT_ROOTFS="$PROMPT_RESULT"
+  fi
+  prompt_value "Unprivileged? 1=ja, 0=nein" "$UNPRIVILEGED" '^[01]$'
+  UNPRIVILEGED="$PROMPT_RESULT"
+  prompt_value "Statische IP (CIDR) oder 'dhcp'" "${CT_IP:-dhcp}" '^(dhcp|([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])|[0-9A-Fa-f:]+/[0-9]{1,3})$'
+  CT_IP="$PROMPT_RESULT"
+  [ "$CT_IP" = "dhcp" ] && CT_IP=""
+  return 0
+}
+
 id_is_free() {
   # pct: ct_status==missing und (falls vorhanden) qm kennt die ID nicht.
   [ "$(ct_status "$1")" = "missing" ] || return 1
@@ -519,6 +564,12 @@ do_install() {
   fi
 
   ctid="${CT_ID:-$(next_free_ctid)}"
+  # Nur stdin-TTY prüfen: stdout läuft wegen des Log-Teess (exec > >(tee …))
+  # immer über eine Pipe und wäre nie ein TTY.
+  if [ "$MODE" = "install" ] && [ "$NON_INTERACTIVE" -ne 1 ] && [ -t 0 ]; then
+    prompt_install_settings "$ctid"
+    ctid="${CT_ID:-$(next_free_ctid)}"
+  fi
   CT_ID="$ctid"  # für on_error sichtbar
   validate_install_inputs
 

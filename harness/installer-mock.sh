@@ -621,6 +621,24 @@ if grep -q "Kein Container 'domainradar' gefunden" <<< "$OUT_UN"; then
 else
   bad "--update ohne Container unklar: $OUT_UN"
 fi
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
+OUT_NI="$(bash "$INSTALLER" --id 268 --non-interactive </dev/null 2>&1 || true)"
+if grep -q "create 268" "$MOCK_STATE" && ! grep -q "Unbekannte Option" <<< "$OUT_NI"; then
+  ok "--non-interactive wird akzeptiert (ohne TTY ohnehin keine Abfragen)"
+else
+  bad "--non-interactive fehlgeschlagen: $OUT_NI"
+fi
+if command -v script >/dev/null 2>&1; then
+  : > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
+  OUT_PTY="$(printf '\n\n\n\n\n\n' | script -qec "bash '$INSTALLER' --id 269" /dev/null 2>&1 || true)"
+  if grep -q "create 269" "$MOCK_STATE" && grep -q "Interaktive Einrichtung" <<< "$OUT_PTY"; then
+    ok "TTY: interaktive Abfragen mit Enter=Defaults funktionieren"
+  else
+    bad "TTY-Prompt-Pfad fehlgeschlagen: $(printf '%s' "$OUT_PTY" | tail -3)"
+  fi
+else
+  echo "  - script nicht verfügbar, TTY-Prompt-Test übersprungen"
+fi
 
 # Inner: Health-Check mit Token + apt-Retry + PATH gesetzt
 if grep -q "Authorization: Bearer \$EFFECTIVE_API_TOKEN" "$ROOT/install/domainradar-inner.sh"; then

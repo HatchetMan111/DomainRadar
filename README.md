@@ -80,8 +80,14 @@ bash -c "$(wget --no-cache --no-cookies -qLO - https://raw.githubusercontent.com
 | `--update` | vorhandenen Container aktualisieren |
 | `--status` | Status, IP und URL anzeigen |
 | `--uninstall [--yes]` | Container löschen (Rückfrage, mit `--yes` ohne) |
+| `--non-interactive` | keine Abfragen (Defaults + Flags; für Skripte, setzt `--yes` mit) |
 | `--debug` | `bash -x`, vollständige Fehlkette inklusive Container-Logs |
 | `--help` | Hilfe |
+
+Im Terminal (TTY) fragt der Installer ohne `--non-interactive` der Reihe nach
+Container-ID, vCPU-Kerne, RAM, Disk, unprivileged und die optionale statische IP
+ab; Enter übernimmt den Wert in Klammern. In Skripten, Pipes oder mit
+`--non-interactive` entfallen die Fragen, es gelten Flags und Defaults.
 
 ### Umgebungsvariablen
 
@@ -354,7 +360,7 @@ vorher sichern, wenn die Beobachtungen gebraucht werden.
 ```bash
 PYTHONPATH=src python3 -m pytest test/ -q      # 230 Unit-/API-Tests
 bash harness/run.sh                             # 26 Prüfungen: Pipeline, API, Reboot
-bash harness/installer-mock.sh                  # 51 Prüfungen: Installer ohne Proxmox
+bash harness/installer-mock.sh                  # 53 Prüfungen: Installer ohne Proxmox
 bash -n install/*.sh harness/*.sh && shellcheck -S warning install/*.sh harness/*.sh
 ```
 
@@ -368,7 +374,7 @@ läuft der Befehl ohne.
 |---|---|
 | Unit-/API-Tests | **230 grün** (ctlog, collector, enricher, classifier, config, api, db, domains) |
 | `harness/run.sh` | **26/26** – Pipeline gegen echte CT-Logs, Einstellungsseite, Reboot-Nachweis |
-| `harness/installer-mock.sh` | **51/51** – `pct`/`pveam`/`pvesm`/`pvesh`/`qm`-Attrappen inkl. `--ctid`, Token-Verifikation, Storage-Reserve/Fallback, Onboot-Explizitsetzung, Update-Fehlerfall |
+| `harness/installer-mock.sh` | **53/53** – `pct`/`pveam`/`pvesm`/`pvesh`/`qm`-Attrappen inkl. `--ctid`, `--non-interactive`, TTY-Prompts mit Enter=Defaults, Token-Verifikation, Storage-Reserve/Fallback, Onboot-Explizitsetzung, Update-Fehlerfall |
 | `bash -n` + `shellcheck -S warning` | sauber (Installer, Inner, Harness) |
 | Frontend-Build | `npm ci && npm run build` → 170,5 kB JS (55,2 kB gzip), 12,3 kB CSS (3,0 kB gzip) |
 | UI-/PWA-/Offline-Check (`harness/ui_check.py`) | **174/174** – 320/360/375/390/414/430 px und 768/1024/1280/1440/1920 px, Manifest, Icons, Service Worker, Offline-Reload, Modal/Escape, Deep-Links, Suche, `:focus-visible` |
