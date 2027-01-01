@@ -1,7 +1,11 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
+import { Loader2, X } from "lucide-react";
 
 // Detailansicht: was auf der Seite stand, wie sie eingeordnet wurde, was sich tat.
 export default function DomainDetail({ data, onClose }) {
+  const closeRef = useRef(null);
+  const loading = Boolean(data && data.__loading);
+
   useEffect(() => {
     const onKey = (e) => {
       if (e.key === "Escape") onClose();
@@ -10,13 +14,30 @@ export default function DomainDetail({ data, onClose }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  // Hintergrund nicht mitscrollen, solange der Dialog offen ist
+  useEffect(() => {
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = previous;
+    };
+  }, []);
+
+  // Fokus in den Dialog holen (Tastaturbedienung); beim Schließen zurückgeben
+  useEffect(() => {
+    if (!loading) closeRef.current?.focus();
+  }, [loading]);
+
   if (!data) return null;
 
-  if (data.__loading) {
+  if (loading) {
     return (
       <div className="overlay" onClick={onClose}>
         <div className="detail" role="dialog" aria-modal="true" aria-label="Domain wird geladen">
-          <p className="empty">Lädt {data.domain} …</p>
+          <p className="empty state-empty">
+            <Loader2 size={24} className="spin state-icon" aria-hidden="true" />
+            Lädt {data.domain} …
+          </p>
         </div>
       </div>
     );
@@ -41,8 +62,14 @@ export default function DomainDetail({ data, onClose }) {
               {d.final_url ? ` · ${d.final_url}` : ""}
             </p>
           </div>
-          <button className="close" onClick={onClose} aria-label="Schließen">
-            ×
+          <button
+            className="close"
+            onClick={onClose}
+            aria-label="Schließen"
+            title="Schließen (Esc)"
+            ref={closeRef}
+          >
+            <X size={20} aria-hidden="true" />
           </button>
         </header>
 

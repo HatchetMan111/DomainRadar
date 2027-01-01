@@ -13,7 +13,7 @@
 #  systemd-Services für API und vier Timer für die Pipeline. Kein Docker nötig.
 #
 #  Installation (auf dem Proxmox-Host als root):
-#    bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DomainRadar/main/install/domainradar.sh)"
+#    bash -c "$(wget --no-cache --no-cookies -qLO - https://raw.githubusercontent.com/HatchetMan111/DomainRadar/main/install/domainradar.sh)"
 #
 #  Mit Optionen (direkt hinter dem schließenden Anführungszeichen):
 #    ... " --id 250 --memory 8192 --cores 4 --ollama --api-token <token>
@@ -26,11 +26,10 @@
 #  Update / Status / Deinstall / Debug:
 #    ... " --update | --status | --uninstall | --debug
 #
-#  Hinweis: Die Web-UI bindet an 0.0.0.0 und hat KEINE Authentifizierung.
-#  Wer den Port aus dem LAN erreichbar macht, stellt eine öffentliche
-#  Beobachtungsdatenbank ins Netz – inklusive der Einstellungsseite, auf der
-#  API-Keys hinterlegt werden. Hinter Firewall belassen oder Reverse-Proxy
-#  mit Basic-Auth davorsetzen.
+#  Hinweis: Die Web-UI bindet an 0.0.0.0. Ohne DOMAINRADAR_API_TOKEN ist sie
+#  ohne Authentifizierung erreichbar – inklusive der Einstellungsseite, auf der
+#  API-Keys hinterlegt werden. Im LAN hinter einer Firewall betreiben oder per
+#  --api-token <token> absichern (Bearer-Token fuer alle /api/*-Requests).
 # =============================================================================
 
 set -Eeuo pipefail
@@ -46,7 +45,7 @@ REPO_URL="https://github.com/HatchetMan111/DomainRadar.git"
 # aber garantiert aus demselben Snapshot (s. do_install).
 SOURCE_REF="${DOMAINRADAR_REF:-main}"
 EXPECTED_INNER_VERSION="5"
-ONE_LINER="bash -c \"\$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DomainRadar/${SOURCE_REF}/install/domainradar.sh)\""
+ONE_LINER="bash -c \"\$(wget --no-cache --no-cookies -qLO - https://raw.githubusercontent.com/HatchetMan111/DomainRadar/${SOURCE_REF}/install/domainradar.sh)\""
 APP_PORT="8477"
 DEFAULT_CORES=2
 DEFAULT_RAM=2048
@@ -79,6 +78,7 @@ UNPRIVILEGED="${UNPRIVILEGED:-1}"
 TZ_NAME="${TZ:-Europe/Berlin}"
 LOG_FILE="/tmp/${APP_NAME}-install.log"
 STAGE_DIR=""
+ACTIVE_API_TOKEN=""
 
 if [ -t 1 ]; then
   C_RESET=$'\033[0m'; C_INFO=$'\033[34m'; C_OK=$'\033[32m'
@@ -135,10 +135,10 @@ usage() {
 DomainRadar-Installer (Proxmox VE)
 
 Aufruf (Einzeiler, gepinnt empfohlen):
-  bash -c "\$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DomainRadar/${SOURCE_REF}/install/domainradar.sh)" -- [OPTIONEN]
+  bash -c "\$(wget --no-cache --no-cookies -qLO - https://raw.githubusercontent.com/HatchetMan111/DomainRadar/${SOURCE_REF}/install/domainradar.sh)" -- [OPTIONEN]
 
 Optionen:
-  --id <100-999999999>    Container-ID (Default: naechste freie)
+  --id <100-999999999>    Container-ID (Default: naechste freie; Alias: --ctid)
   --hostname <name>       Container-Hostname (Default: domainradar)
   --storage <name>        Storage (Default: erstes mit content=rootdir)
   --cores <n>             vCPUs (1-64, Default: 2; --ollama: 4)
@@ -178,7 +178,7 @@ parse_args() {
   }
   while [[ ${#args[@]} -gt 0 ]]; do
     case "${args[0]}" in
-      --id|-ctid)       need_val --id;       CT_ID="${args[1]}"; CT_ID_SET=1; args=("${args[@]:2}") ;;
+      --id|--ctid|-ctid) need_val --id;       CT_ID="${args[1]}"; CT_ID_SET=1; args=("${args[@]:2}") ;;
       --hostname)       need_val --hostname; CT_HOSTNAME="${args[1]}"; args=("${args[@]:2}") ;;
       --storage)        need_val --storage;  CT_STORAGE="${args[1]}"; args=("${args[@]:2}") ;;
       --cores)          need_val --cores;    CT_CORES="${args[1]}"; CORES_SET=1; args=("${args[@]:2}") ;;
@@ -240,6 +240,35 @@ next_free_ctid() {
   }
 }
 
+storage_status_json() {
+  # Freiraum über die PVE-API (JSON, Feld "avail"/"total" in Bytes) statt
+  # Tabellen-Spaltenindex: ob pvesm-status-Datenzeilen (KiB) tragen, ist
+  # versionsabhängig. Ausgabe: "<avail_bytes> <total_bytes>" oder Exit 1.
+  local storage=$1 node json avail total
+  node="$(hostname 2>/dev/null || echo pve)"
+  json="$(pvesh get "/nodes/${node}/storage/${storage}/status" --output-format json 2>/dev/null \
+    | tr -d '[:space:]' || true)"
+  avail="$(printf '%s' "$json" | grep -oE '"avail"[^0-9]*[0-9]+' | grep -oE '[0-9]+$' | head -n 1 || true)"
+  total="$(printf '%s' "$json" | grep -oE '"total"[^0-9]*[0-9]+' | grep -oE '[0-9]+$' | head -n 1 || true)"
+  [[ "$avail" =~ ^[0-9]+$ ]] || return 1
+  echo "${avail} ${total:-0}"
+}
+
+storage_has_rootdir() {
+  # Prüft in /etc/pve/storage.cfg, ob ein Storage content=rootdir anbietet.
+  # Exit 0 = ja, 1 = nein (cfg lesbar), 2 = cfg nicht lesbar/unbekannt.
+  local storage=$1 cfg="${PVE_STORAGE_CFG:-/etc/pve/storage.cfg}"
+  [ -r "$cfg" ] || return 2
+  awk -v want="$storage" '
+    /^[^[:space:]#]/ { found = ($2 == want) }
+    found && /^[[:space:]]*content/ {
+      n = split($2, a, ",")
+      for (i = 1; i <= n; i++) if (a[i] == "rootdir") ok = 1
+    }
+    END { exit(ok ? 0 : 1) }
+  ' "$cfg"
+}
+
 pick_storage() {
   # 1) explizit per --storage vorgegeben → Existenz gegen pvesm prüfen
   if [ -n "$CT_STORAGE" ]; then
@@ -251,34 +280,61 @@ pick_storage() {
     die "Storage '$CT_STORAGE' existiert nicht auf diesem Host – bitte --storage korrigieren (pvesm status)"
   fi
 
-  local storage="" cfg="${PVE_STORAGE_CFG:-/etc/pve/storage.cfg}"
+  local need=$(( CT_ROOTFS * 1073741824 ))
+  local thin="" dir="" name type info avail total reserve quarter
+  local -a thin_candidates=() other_candidates=()
+  local listing cand
 
-  # 2) /etc/pve/storage.cfg lesen: erstes Storage mit content=rootdir.
-  #    WICHTIG: pvesm status hat KEINE Content-Spalte – dort steht nie
-  #    "rootdir" im letzten Feld (nur Name Type Status Total Used Avail %).
-  if [ -r "$cfg" ]; then
-    storage="$(awk '
-      /^[^[:space:]#]/ { name = $2 }
-      /^[[:space:]]*content/ && name != "" {
-        n = split($2, a, ",")
-        for (i = 1; i <= n; i++) if (a[i] == "rootdir") { print name; found = 1; exit }
-      }
-    ' "$cfg")"
+  # 2) Kandidaten mit content=rootdir über pvesm status (aktive, container-
+  #    taugliche Typen). pvesm status hat keine Content-Spalte, --content
+  #    rootdir filtert serverseitig. Ältere PVE-Versionen kennen den Filter
+  #    nicht zuverlässig → Fallback auf die ungefilterte Liste; zusätzlich
+  #    wird gegen storage.cfg geprüft, dass rootdir wirklich enthalten ist.
+  listing="$(pvesm status --content rootdir 2>/dev/null || true)"
+  if [ "$(printf '%s\n' "$listing" | grep -c . || true)" -le 1 ]; then
+    listing="$(pvesm status 2>/dev/null || true)"
   fi
+  while IFS='|' read -r name type; do
+    [ -n "$name" ] || continue
+    if [ -r "${PVE_STORAGE_CFG:-/etc/pve/storage.cfg}" ] && ! storage_has_rootdir "$name"; then
+      continue
+    fi
+    case "$type" in
+      lvmthin|zfspool|zfs|btrfs) thin_candidates+=("$name|$type") ;;
+      dir|lvm|rbd|cephfs|nfs|cifs) other_candidates+=("$name|$type") ;;
+    esac
+  done < <(printf '%s\n' "$listing" | awk 'NR>1 && $3=="active" && ($2 ~ /^(lvmthin|zfspool|zfs|btrfs|dir|lvm|rbd|cephfs|nfs|cifs)$/) {print $1"|"$2}')
 
-  # 3) Fallback: aktives Storage eines container-tauglichen Typs aus
-  #    pvesm status, Block-Storage-Typen vor reinem dir bevorzugt
-  if [ -z "$storage" ]; then
-    storage="$(pvesm status 2>/dev/null | awk '
-      $3 == "active" {
-        if ($2 ~ /^(lvmthin|lvm|zfspool|zfs|rbd|cephfs|nfs|cifs|btrfs|iscsi|iscsidirect|drbd)$/) { print $1; ok = 1; exit }
-        if ($2 == "dir" && d == "") d = $1
-      }
-      END { if (!ok && d != "") print d }')"
-  fi
-
-  # 4) letzter Fallback: klassischer PVE-Default
-  echo "${storage:-local-lvm}"
+  # 3) Thin-Pools zuerst, aber nur mit Reserve (mind. 25 % bzw. 5 GB müssen
+  #    frei bleiben), danach dir/lvm mit genügend Platz. Reicht nirgends
+  #    genug, wird vor pct create abgebrochen.
+  for cand in ${thin_candidates[@]+"${thin_candidates[@]}"} ${other_candidates[@]+"${other_candidates[@]}"}; do
+    name="${cand%%|*}"; type="${cand##*|}"
+    info="$(storage_status_json "$name" || true)"
+    avail="${info%% *}"; total="${info##* }"
+    if [[ ! "$avail" =~ ^[0-9]+$ ]]; then
+      # Keine API-Auskunft (pvesh-Fehler): als Notnagel merken; die
+      # Freiraum-Prüfung warnt dann statt abzubrechen.
+      [ -z "$dir" ] && dir="$name"
+      continue
+    fi
+    case "$type" in
+      lvmthin|zfspool|zfs|btrfs)
+        reserve=$(( 5 * 1073741824 ))
+        if [[ "$total" =~ ^[0-9]+$ ]] && [ "$total" -gt 0 ]; then
+          quarter=$(( total / 4 ))
+          [ "$quarter" -gt "$reserve" ] && reserve=$quarter
+        fi
+        if [ "$avail" -ge $(( need + reserve )) ]; then thin="$name"; break; fi
+        ;;
+      *)
+        if [ "$avail" -ge "$need" ]; then dir="$name"; break; fi
+        ;;
+    esac
+  done
+  name="${thin:-$dir}"
+  [ -n "$name" ] || die "Kein Storage mit genügend freiem Platz für ${CT_ROOTFS} GB gefunden (Thin-Pools brauchen 25 %/5 GB Reserve; pvesm status prüfen oder --storage <name>)"
+  echo "$name"
 }
 
 pick_template_storage() {
@@ -354,18 +410,11 @@ id_is_free() {
 }
 
 check_storage_space() {
-  # Freiraum ueber die API (JSON, Feld "avail" in Bytes) statt Tabellen-
-  # Spaltenindex: ob pvesm-status-Datenzeilen (KiB)-Tokens tragen, ist
-  # versionsabhaengig. Nicht ermittelbar -> Warnung, kein Abbruch.
-  local storage=$1 avail_bytes need_bytes node
-  node="$(hostname 2>/dev/null)"
-  # || true ist PFLICHT: mit pipefail wuerde ein leeres/fehlerhaftes pvesh
-  # (grep ohne Treffer = Exit 1, head-SIGPIPE) sonst per ERR-Trap die ganze
-  # Installation abbrechen, statt in den Warn-Pfad unten zu fallen.
-  # tr -d whitespace macht das Parsing gegen pretty-JSON robust.
-  avail_bytes="$(pvesh get "/nodes/${node}/storage/${storage}/status" --output-format json 2>/dev/null \
-    | tr -d '[:space:]' \
-    | grep -oE '"avail"[^0-9]*[0-9]+' | grep -oE '[0-9]+$' | head -n 1 || true)"
+  # Nicht ermittelbar -> Warnung, kein Abbruch (pvesh-Fehler auf echten Hosts
+  # schon vorgekommen: grep/head unter pipefail brechen sonst die Installation ab).
+  local storage=$1 info avail_bytes need_bytes
+  info="$(storage_status_json "$storage" || true)"
+  avail_bytes="${info%% *}"
   [[ "$avail_bytes" =~ ^[0-9]+$ ]] || { msg_warn "Freiraum auf '$storage' nicht ermittelbar – ohne Prüfung weiter"; return 0; }
   need_bytes=$(( CT_ROOTFS * 1073741824 ))
   [ "$avail_bytes" -ge "$need_bytes" ] || die "Storage '$storage' hat nur $((avail_bytes/1073741824)) GB frei, benötigt werden ${CT_ROOTFS} GB (pvesm status prüfen)"
@@ -465,21 +514,22 @@ do_install() {
     MODE="update"
     CT_ID="$existing"
   fi
+  if [ "$MODE" = "update" ] && [ -z "$existing" ]; then
+    die "Kein Container '$CT_HOSTNAME' gefunden – --update braucht eine bestehende Installation (ohne --update neu installieren oder --hostname/--id prüfen)"
+  fi
 
   ctid="${CT_ID:-$(next_free_ctid)}"
   CT_ID="$ctid"  # für on_error sichtbar
   validate_install_inputs
-  if [ "$MODE" != "update" ]; then
-    id_is_free "$ctid" || die "Container-ID $ctid ist bereits belegt (pct/qm list prüfen oder --id wählen)"
-  fi
-  storage="$(pick_storage)"
-  [ -n "$storage" ] || die "Kein geeignetes Storage gefunden – bitte --storage <name> angeben"
-  check_storage_space "$storage"
-  template="${CT_TEMPLATE:-$(pick_template)}"
 
   if [ "$MODE" = "update" ]; then
     msg_info "Aktualisiere Container $ctid"
   else
+    id_is_free "$ctid" || die "Container-ID $ctid ist bereits belegt (pct/qm list prüfen oder --id wählen)"
+    storage="$(pick_storage)"
+    [ -n "$storage" ] || die "Kein geeignetes Storage gefunden – bitte --storage <name> angeben"
+    check_storage_space "$storage"
+    template="${CT_TEMPLATE:-$(pick_template)}"
     msg_info "Erstelle Container $ctid (Storage: $storage, rootfs ${CT_ROOTFS} GB)"
     pct create "$ctid" "$template" \
       --hostname "$CT_HOSTNAME" \
@@ -488,13 +538,19 @@ do_install() {
       --swap "$CT_SWAP" \
       --rootfs "${storage}:${CT_ROOTFS}" \
       --net0 "name=eth0,bridge=${CT_BRIDGE},ip=${CT_IP:-dhcp},firewall=0" \
-      --features "keyctl=1" \
+      --features "nesting=1,keyctl=1" \
       --unprivileged "$UNPRIVILEGED" \
       --onboot 1 \
       --start 1 \
-      --description "${APP_NAME} – Radar für neue .de-Domains (Web-UI auf Port ${WEB_PORT})" \
+      --description "${APP_NAME} - Radar fuer neue .de-Domains (Web-UI auf Port ${WEB_PORT})" \
       --tags "domainradar" || die "pct create fehlgeschlagen"
-    msg_ok "Container $ctid erstellt"
+    # PVE 9 ignoriert --onboot 1 bei pct create in manchen Konstellationen –
+    # explizit setzen und die Config prüfen, statt sich auf das Flag zu verlassen.
+    pct set "$ctid" --onboot 1 || die "pct set $ctid --onboot 1 fehlgeschlagen"
+    if ! pct config "$ctid" 2>/dev/null | grep -qE '^onboot: 1$'; then
+      die "onboot=1 ist nach pct set nicht in 'pct config $ctid' sichtbar"
+    fi
+    msg_ok "Container $ctid erstellt (onboot=1 geprüft)"
   fi
 
   verify_ct_started "$ctid"
@@ -579,6 +635,11 @@ chmod 644 /etc/cron.d/domainradar" || die "cron-Datei im Container konnte nicht 
     pct exec "$ctid" -- rm -f /etc/cron.d/domainradar || true
   fi
 
+  # Effektiven Token für Verifikation/Summary bestimmen: bei --update ohne
+  # --api-token greift der in der .env erhaltene bestehende Token.
+  ACTIVE_API_TOKEN="$(pct exec "$ctid" -- sh -c 'sed -n "s/^DOMAINRADAR_API_TOKEN=//p" /opt/domainradar/.env 2>/dev/null | head -1' 2>/dev/null || true)"
+  [ -n "$API_TOKEN" ] && ACTIVE_API_TOKEN="$API_TOKEN"
+
   verify_installation "$ctid"
 
   local ip
@@ -592,8 +653,14 @@ chmod 644 /etc/cron.d/domainradar" || die "cron-Datei im Container konnte nicht 
   echo "  Container: $ctid  (Hostname: $CT_HOSTNAME)"
   echo "  Logs:      pct exec $ctid -- journalctl -u domainradar-collect -n 30"
   echo
-  msg_warn "Die Web-UI hat KEINE Authentifizierung und bindet an 0.0.0.0."
-  msg_warn "Nicht aus dem Internet erreichbar machen – API-Keys stehen in den Einstellungen."
+  if [ -n "$ACTIVE_API_TOKEN" ]; then
+    msg_ok "API-Schutz aktiv: Bearer-Token gesetzt (DOMAINRADAR_API_TOKEN)"
+    echo "  Token:     in /opt/domainradar/.env (DOMAINRADAR_API_TOKEN) – im Browser auf der Einstellungsseite eintragen"
+  else
+    msg_warn "Die Web-UI hat KEINE Authentifizierung und bindet an 0.0.0.0."
+    msg_warn "Nicht aus dem Internet erreichbar machen – API-Keys stehen in den Einstellungen."
+    msg_warn "Absichern: --api-token <token> setzen oder Token auf der Einstellungsseite eintragen."
+  fi
   echo
 }
 
@@ -608,10 +675,14 @@ verify_installation() {
   fi
   msg_ok "Service domainradar-api ist aktiv"
 
-  # uvicorn braucht einen Moment – 15 s Geduld statt sofortigem Fehlschlag
+  # uvicorn braucht einen Moment – 15 s Geduld statt sofortigem Fehlschlag.
+  # Ist ein Bearer-Token gesetzt, braucht auch /api/health den Header.
   local code="" _
+  local -a auth_hdr=()
+  local tok="${ACTIVE_API_TOKEN:-$API_TOKEN}"
+  [ -n "$tok" ] && auth_hdr=(-H "Authorization: Bearer $tok")
   for _ in $(seq 1 15); do
-    code="$(pct exec "$id" -- curl -s -o /dev/null -w '%{http_code}' -m 4 "http://127.0.0.1:$WEB_PORT/api/health" 2>/dev/null || true)"
+    code="$(pct exec "$id" -- curl -s -o /dev/null -w '%{http_code}' -m 4 "${auth_hdr[@]}" "http://127.0.0.1:$WEB_PORT/api/health" 2>/dev/null || true)"
     [ "$code" = "200" ] && break
     sleep 1
   done
@@ -624,7 +695,7 @@ verify_installation() {
     lan_ip="$(pct exec "$id" -- hostname -I 2>/dev/null | awk '{print $1}')"
     if [ -n "$lan_ip" ] && [ "$lan_ip" != "127.0.0.1" ]; then
       for _ in $(seq 1 10); do
-        code_lan="$(pct exec "$id" -- curl -s -o /dev/null -w '%{http_code}' -m 4 "http://$lan_ip:$WEB_PORT/api/health" 2>/dev/null || true)"
+        code_lan="$(pct exec "$id" -- curl -s -o /dev/null -w '%{http_code}' -m 4 "${auth_hdr[@]}" "http://$lan_ip:$WEB_PORT/api/health" 2>/dev/null || true)"
         [ "$code_lan" = "200" ] && break
         sleep 1
       done

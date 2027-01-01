@@ -1,11 +1,13 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
-// Bewusst relative Basis: das Frontend liegt unter beliebigen Pfaden im LXC.
+// Wurzel-basierte URLs: FastAPI liefert die Oberfläche unter "/" aus; nur so
+// zeigen Manifest-, Icon- und Service-Worker-Pfade auch auf SPA-Unterrouten
+// (/settings) zuverlässig auf die richtigen Dateien.
 // Dev-Proxy zeigt auf die FastAPI, damit `npm run dev` gegen echte Daten läuft.
 export default defineConfig({
   plugins: [react()],
-  base: "./",
+  base: "/",
   build: {
     outDir: "dist",
     emptyOutDir: true,

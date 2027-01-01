@@ -463,6 +463,57 @@ class TestSpaFallback:
         assert "FastAPI-Anwendung" not in res.text
 
 
+class TestPwaServing:
+    """PWA-Bausteine müssen mit korrektem Typ und ohne HTTP-Cache ausgeliefert
+    werden; fehlende Dateien dürfen NICHT als index.html (200) zurückkommen."""
+
+    def test_missing_pwa_files_are_404_not_index(self, client):
+        for path in ("/manifest.webmanifest", "/sw.js", "/icons/icon-192.png", "/favicon.ico"):
+            res = client.get(path)
+            assert res.status_code == 404, f"{path} lieferte {res.status_code} statt 404"
+
+    def test_manifest_sw_icon_content_types_and_cache_headers(self, tmp_path, monkeypatch):
+        web_dist = tmp_path / "dist"
+        (web_dist / "icons").mkdir(parents=True)
+        (web_dist / "index.html").write_text("<!doctype html><div id=root></div>", encoding="utf-8")
+        (web_dist / "manifest.webmanifest").write_text('{"name": "DomainRadar"}', encoding="utf-8")
+        (web_dist / "sw.js").write_text("// service worker", encoding="utf-8")
+        (web_dist / "icons" / "icon-192.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        monkeypatch.setenv("DOMAINRADAR_WEB", str(web_dist))
+        app = create_app(str(tmp_path / "pwa.db"))
+        c = TestClient(app)
+
+        manifest = c.get("/manifest.webmanifest")
+        assert manifest.status_code == 200
+        assert manifest.headers["content-type"].startswith("application/manifest+json")
+        assert "no-cache" in manifest.headers.get("cache-control", "")
+
+        sw = c.get("/sw.js")
+        assert sw.status_code == 200
+        assert "javascript" in sw.headers["content-type"]
+        assert "no-cache" in sw.headers.get("cache-control", "")
+
+        icon = c.get("/icons/icon-192.png")
+        assert icon.status_code == 200
+        assert icon.headers["content-type"] == "image/png"
+
+        # index.html darf ebenfalls nicht lange gecacht werden (Chunk-Hashes)
+        home = c.get("/")
+        assert home.status_code == 200
+        assert "no-cache" in home.headers.get("cache-control", "")
+
+
+class TestAuthUnicode:
+    def test_unicode_configured_token_does_not_crash_comparison(self, client, monkeypatch):
+        # HTTP-Header sind ASCII; ein konfiguriertes Token mit Umlaut darf bei
+        # einem falschen Header keinen TypeError (-> 500) auslösen, sondern 403.
+        import domainradar.api as api_mod
+
+        monkeypatch.setattr(api_mod, "API_TOKEN", "tökén-123")
+        wrong = client.get("/api/stats", headers={"Authorization": "Bearer token"})
+        assert wrong.status_code == 403
+
+
 class TestCsvExport:
     def test_quoting_and_formula_protection(self, client, tmp_path):
         import csv

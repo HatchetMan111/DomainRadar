@@ -16,6 +16,7 @@ from __future__ import annotations
 import csv
 import io
 import logging
+import mimetypes
 import os
 import secrets
 import shlex
@@ -33,6 +34,16 @@ from .db import Database
 from .domains import display_name
 
 log = logging.getLogger("domainradar.api")
+
+# PWA-Manifest braucht einen eigenen Content-Type; sonst liefert der
+# mimetypes-Default je nach System "application/octet-stream".
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+
+# Dateien, die der Service Worker nie aus dem HTTP-Cache bedienen darf.
+NO_CACHE_FILES = {"sw.js", "manifest.webmanifest", "index.html"}
+# Pfade, die bei fehlender Datei 404 liefern müssen statt der SPA-Indexseite
+# (sonst bekommt der Browser HTML als Manifest/Script/Icon).
+PWA_PATHS = {"manifest.webmanifest", "sw.js", "favicon.ico", "favicon.svg"}
 
 DB_PATH = os.environ.get("DOMAINRADAR_DB", "/opt/domainradar/data/domainradar.db")
 WEB_DIST = Path(os.environ.get("DOMAINRADAR_WEB", "/opt/domainradar/web"))
@@ -60,7 +71,9 @@ def _check_auth(request: Request) -> None:
             headers={"WWW-Authenticate": "Bearer"},
         )
     token = header.removeprefix("Bearer ").strip()
-    if not secrets.compare_digest(token, API_TOKEN):
+    # Als Bytes vergleichen: compare_digest wirft bei Nicht-ASCII-str einen
+    # TypeError (-> HTTP 500), z. B. wenn ein Token Umlaute enthält.
+    if not secrets.compare_digest(token.encode("utf-8"), API_TOKEN.encode("utf-8")):
         raise HTTPException(
             status_code=403,
             detail="Token ungültig",
@@ -449,7 +462,7 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
 
         @app.get("/")
         def index():
-            return FileResponse(str(dist / "index.html"))
+            return FileResponse(str(dist / "index.html"), headers={"Cache-Control": "no-cache"})
 
         @app.get("/{path:path}")
         def spa(path: str):
@@ -461,8 +474,13 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
             base = dist.resolve()
             candidate = (base / path).resolve()
             if candidate.is_file() and (candidate == base or base in candidate.parents):
-                return FileResponse(str(candidate))
-            return FileResponse(str(dist / "index.html"))
+                headers = {"Cache-Control": "no-cache"} if candidate.name in NO_CACHE_FILES else None
+                return FileResponse(str(candidate), headers=headers)
+            # Manifest, Service Worker, Icons & Favicon nie durch index.html
+            # ersetzen: der Browser braucht dort 404, kein HTML mit Status 200.
+            if path in PWA_PATHS or path.startswith("icons/"):
+                raise HTTPException(status_code=404, detail="Nicht gefunden")
+            return FileResponse(str(dist / "index.html"), headers={"Cache-Control": "no-cache"})
     else:
         log.warning("Kein Web-Build gefunden – nur API (/api/startups)")
 

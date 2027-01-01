@@ -1,18 +1,37 @@
+import { Loader2, Radar } from "lucide-react";
+
 // Zwei Sichten auf denselben Bestand: Markt (breit) und Leads (Produkt + Betreiber).
 // Der Umschalter ändert nur den Filter, nicht die Datenquelle.
 
 export default function DomainTable({ rows, view, total = 0, loading = false, onOpen }) {
   if (!rows.length) {
-    if (loading) return <p className="empty">Lädt …</p>;
-    if (total === 0) {
+    if (loading) {
       return (
-        <p className="empty">
-          Noch keine Domains beobachtet. Der erste Sammellauf braucht ein paar
-          Minuten – danach erscheinen hier die Funde.
-        </p>
+        <div className="empty state-empty" role="status">
+          <Loader2 size={28} className="spin state-icon" aria-hidden="true" />
+          <p className="state-title">Domains werden geladen …</p>
+        </div>
       );
     }
-    return <p className="empty">Keine Treffer für diese Filter.</p>;
+    if (total === 0) {
+      return (
+        <div className="empty state-empty">
+          <Radar size={32} className="state-icon" aria-hidden="true" />
+          <p className="state-title">Noch keine Domains beobachtet</p>
+          <p className="state-hint">
+            Der erste Sammellauf braucht ein paar Minuten – danach erscheinen hier
+            die Funde. Du kannst auch oben eine Adresse direkt prüfen.
+          </p>
+        </div>
+      );
+    }
+    return (
+      <div className="empty state-empty">
+        <Radar size={32} className="state-icon" aria-hidden="true" />
+        <p className="state-title">Keine Treffer für diese Filter</p>
+        <p className="state-hint">Suchbegriff, Kategorie oder Zeitraum anpassen.</p>
+      </div>
+    );
   }
 
   const leads = view === "leads";

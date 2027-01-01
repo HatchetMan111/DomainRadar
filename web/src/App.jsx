@@ -1,4 +1,13 @@
 import { Component, useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Loader2,
+  Radar,
+  RefreshCw,
+  Search,
+  Settings as SettingsIcon,
+  WifiOff,
+} from "lucide-react";
 import { api } from "./api.js";
 import DomainTable from "./DomainTable.jsx";
 import DomainDetail from "./DomainDetail.jsx";
@@ -19,10 +28,13 @@ class ErrorBoundary extends Component {
   render() {
     if (this.state.error) {
       return (
-        <div className="error" style={{ margin: "40px auto", maxWidth: 600 }}>
-          <strong>Etwas ist schiefgelaufen.</strong>
-          <p>{String(this.state.error.message || this.state.error)}</p>
-          <button className="ghost" onClick={() => this.setState({ error: null })}>
+        <div className="error" style={{ margin: "40px auto", maxWidth: 600 }} role="alert">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <span>
+            <strong>Etwas ist schiefgelaufen.</strong>{" "}
+            {String(this.state.error.message || this.state.error)}
+          </span>
+          <button className="linklike" onClick={() => this.setState({ error: null })}>
             Erneut versuchen
           </button>
         </div>
@@ -34,12 +46,24 @@ class ErrorBoundary extends Component {
 
 const PAGE_SIZE = 200;
 
+function viewFromUrl() {
+  try {
+    return new URLSearchParams(window.location.search).get("view") === "leads"
+      ? "leads"
+      : "market";
+  } catch {
+    return "market";
+  }
+}
+
+function pageFromUrl() {
+  return window.location.pathname.startsWith("/settings") ? "settings" : "radar";
+}
+
 export default function App() {
   // Direkter Einstieg auf /settings (z. B. Lesezeichen) respektieren
-  const [page, setPage] = useState(() =>
-    window.location.pathname.startsWith("/settings") ? "settings" : "radar"
-  );
-  const [view, setView] = useState("market");
+  const [page, setPage] = useState(pageFromUrl);
+  const [view, setView] = useState(viewFromUrl);
   const [rows, setRows] = useState([]);
   const [stats, setStats] = useState(null);
   const [categories, setCategories] = useState([]);
@@ -47,7 +71,7 @@ export default function App() {
   const [error, setError] = useState("");
   const [q, setQ] = useState("");
   const [category, setCategory] = useState("");
-  const [sort, setSort] = useState("newest");
+  const [sort, setSort] = useState(() => (viewFromUrl() === "leads" ? "leadscore" : "newest"));
   const [detail, setDetail] = useState(null);
   const [runBusy, setRunBusy] = useState(false);
   const [runMsg, setRunMsg] = useState("");
@@ -56,8 +80,12 @@ export default function App() {
   const [checkBusy, setCheckBusy] = useState(false);
   const [checkMsg, setCheckMsg] = useState("");
   const [total, setTotal] = useState(0);
+  const [online, setOnline] = useState(() =>
+    typeof navigator === "undefined" ? true : navigator.onLine,
+  );
   const requestSeq = useRef(0);
   const rowsRef = useRef([]);
+  const wasOffline = useRef(false);
   useEffect(() => {
     rowsRef.current = rows;
   }, [rows]);
@@ -104,7 +132,7 @@ export default function App() {
         if (seq === requestSeq.current) setLoading(false);
       }
     },
-    [view, q, category, sort, days]
+    [view, q, category, sort, days],
   );
 
   const loadMore = useCallback(() => load(true), [load]);
@@ -114,6 +142,48 @@ export default function App() {
     const t = setTimeout(load, 250);
     return () => clearTimeout(t);
   }, [load]);
+
+  // Online/Offline-Status: Banner + automatisches Nachladen nach Verbindung
+  useEffect(() => {
+    const up = () => {
+      setOnline(true);
+      if (wasOffline.current) {
+        wasOffline.current = false;
+        load();
+        api.stats().then(setStats).catch(() => {});
+      }
+    };
+    const down = () => {
+      wasOffline.current = true;
+      setOnline(false);
+    };
+    window.addEventListener("online", up);
+    window.addEventListener("offline", down);
+    return () => {
+      window.removeEventListener("online", up);
+      window.removeEventListener("offline", down);
+    };
+  }, [load]);
+
+  // Deep-Links: /settings und ?view=leads auch per Zurück/Vor beibehalten
+  useEffect(() => {
+    const onPop = () => {
+      setPage(pageFromUrl());
+      setView(viewFromUrl());
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  const gotoPage = useCallback((next) => {
+    setPage(next);
+    const path = next === "settings" ? "/settings" : "/";
+    const url = new URL(window.location.href);
+    if (url.pathname !== path) {
+      url.pathname = path;
+      window.history.pushState({}, "", url.pathname + url.search);
+    }
+  }, []);
 
   const openDomain = useCallback(async (domain) => {
     setDetail({ domain, __loading: true });
@@ -199,14 +269,31 @@ export default function App() {
     setView(next);
     // Leads default auf Score, Markt auf Neueste – die Optionen unterscheiden sich
     setSort(next === "leads" ? "leadscore" : "newest");
+    const url = new URL(window.location.href);
+    if (next === "leads") url.searchParams.set("view", "leads");
+    else url.searchParams.delete("view");
+    window.history.replaceState({}, "", url.pathname + url.search);
   };
 
   return (
     <ErrorBoundary>
       <div className="app">
+        {!online ? (
+          <div className="offline-banner" role="status">
+            <WifiOff size={16} aria-hidden="true" />
+            <span>
+              Keine Verbindung zum Server. Die Oberfläche bleibt sichtbar; Daten
+              erscheinen, sobald wieder Netz da ist.
+            </span>
+          </div>
+        ) : null}
+
         <header className="head">
           <div>
-            <h1>DomainRadar</h1>
+            <h1>
+              <Radar size={24} className="brand-icon" aria-hidden="true" />
+              DomainRadar
+            </h1>
             <p className="sub">
               Neu beobachtete .de-Domains aus Certificate-Transparency-Logs.
               Vollständig lokal.
@@ -216,16 +303,18 @@ export default function App() {
           <nav className="views" aria-label="Bereich">
             <button
               className={page === "radar" ? "tab active" : "tab"}
-              onClick={() => setPage("radar")}
+              onClick={() => gotoPage("radar")}
               aria-current={page === "radar"}
             >
+              <Radar size={16} aria-hidden="true" />
               Radar
             </button>
             <button
               className={page === "settings" ? "tab active" : "tab"}
-              onClick={() => setPage("settings")}
+              onClick={() => gotoPage("settings")}
               aria-current={page === "settings"}
             >
+              <SettingsIcon size={16} aria-hidden="true" />
               Einstellungen
             </button>
           </nav>
@@ -295,6 +384,11 @@ export default function App() {
                 disabled={checkBusy || !checkQ.trim()}
                 title="Domain wird jetzt abgerufen und eingeordnet"
               >
+                {checkBusy ? (
+                  <Loader2 size={15} className="spin" aria-hidden="true" />
+                ) : (
+                  <Search size={15} aria-hidden="true" />
+                )}
                 {checkBusy ? "prüft …" : "Prüfen"}
               </button>
               <select
@@ -346,7 +440,8 @@ export default function App() {
                 disabled={runBusy}
                 title="CT-Logs jetzt neu einlesen (collect → enrich → classify → changes)"
               >
-                {runBusy ? "läuft …" : "⟳ Jetzt abrufen"}
+                <RefreshCw size={15} className={runBusy ? "spin" : ""} aria-hidden="true" />
+                {runBusy ? "läuft …" : "Jetzt abrufen"}
               </button>
               <span className="count">
                 {loading && !rows.length
@@ -358,7 +453,8 @@ export default function App() {
 
             {error ? (
               <p className="error" role="alert">
-                Fehler: {error}{" "}
+                <AlertTriangle size={16} aria-hidden="true" />
+                <span>Fehler: {error}</span>
                 <button className="linklike" onClick={() => load(false)}>
                   Erneut versuchen
                 </button>
@@ -376,15 +472,20 @@ export default function App() {
               {rows.length > 0 && rows.length < total ? (
                 <div className="more-row">
                   <button className="ghost" onClick={loadMore} disabled={loading}>
-                    {loading ? "Lädt …" : `Mehr laden (${total - rows.length} weitere)`}
+                    {loading ? (
+                      <>
+                        <Loader2 size={15} className="spin" aria-hidden="true" />
+                        Lädt …
+                      </>
+                    ) : (
+                      `Mehr laden (${total - rows.length} weitere)`
+                    )}
                   </button>
                 </div>
               ) : null}
             </main>
 
-            {detail ? (
-              <DomainDetail data={detail} onClose={() => setDetail(null)} />
-            ) : null}
+            {detail ? <DomainDetail data={detail} onClose={() => setDetail(null)} /> : null}
           </>
         )}
 

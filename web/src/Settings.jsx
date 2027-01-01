@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
+import { AlertTriangle, CheckCircle2, Loader2, Save } from "lucide-react";
 import { api, getApiToken, setApiToken } from "./api.js";
 
-// Einstellungsseite. Bewusst ohne Passwort-Feld-Verhalten: der API-Key wird
-// maskiert angezeigt und muss zum Ändern neu eingegeben werden. So landet er
-// nicht im Klartext im DOM oder im Screenshot.
+// Einstellungsseite. Der API-Key wird maskiert angezeigt und muss zum Ändern
+// neu eingegeben werden. So landet er nicht im Klartext im DOM oder im Screenshot.
 export default function Settings({ onSaved }) {
   const [data, setData] = useState(null);
   const [draft, setDraft] = useState({});
@@ -16,6 +16,7 @@ export default function Settings({ onSaved }) {
 
   const load = async () => {
     setLoading(true);
+    setMsg(null);
     try {
       const body = await api.settings();
       setData(body);
@@ -92,8 +93,27 @@ export default function Settings({ onSaved }) {
     }
   };
 
-  if (loading) return <p className="settings-hint">Lädt Einstellungen …</p>;
-  if (!data) return null;
+  if (loading) {
+    return (
+      <p className="settings-hint" role="status">
+        <Loader2 size={16} className="spin" aria-hidden="true" /> Lädt Einstellungen …
+      </p>
+    );
+  }
+  if (!data) {
+    return (
+      <div className="error" role="alert">
+        <AlertTriangle size={16} aria-hidden="true" />
+        <span>
+          Einstellungen konnten nicht geladen werden
+          {msg ? `: ${msg.text}` : "."}
+        </span>
+        <button className="linklike" onClick={load}>
+          Erneut versuchen
+        </button>
+      </div>
+    );
+  }
 
   const groups = data.groups || [];
   const meta = data.meta || {};
@@ -122,15 +142,31 @@ export default function Settings({ onSaved }) {
                 setApiToken(e.target.value);
               }}
             />
+            <span className="token-hint">
+              Gilt nur für diesen Browser-Tab; der Server prüft ihn bei jedem
+              Abruf.
+            </span>
           </label>
           <button className="primary" onClick={save} disabled={saving}>
+            {saving ? (
+              <Loader2 size={15} className="spin" aria-hidden="true" />
+            ) : (
+              <Save size={15} aria-hidden="true" />
+            )}
             {saving ? "Speichert …" : "Speichern"}
           </button>
         </div>
       </div>
 
       {msg ? (
-        <p className={msg.kind === "ok" ? "msg-ok" : "msg-error"}>{msg.text}</p>
+        <p className={msg.kind === "ok" ? "msg-ok" : "msg-error"} role="status">
+          {msg.kind === "ok" ? (
+            <CheckCircle2 size={16} aria-hidden="true" />
+          ) : (
+            <AlertTriangle size={16} aria-hidden="true" />
+          )}
+          {msg.text}
+        </p>
       ) : null}
 
       {groups.map((group) => (
@@ -142,6 +178,8 @@ export default function Settings({ onSaved }) {
               const current = data.values[key];
               const isSecret = current && typeof current === "object" && "is_set" in current;
               const value = draft[key] ?? "";
+              const provider = key === "ollama_base_url" ? "ollama" : "openrouter";
+              const testState = testResult[provider];
               return (
                 <div key={key} className="setting-row">
                   <label htmlFor={`set-${key}`}>{m.label}</label>
@@ -197,30 +235,22 @@ export default function Settings({ onSaved }) {
                     <div className="test-row">
                       <button
                         className="ghost"
-                        onClick={() => test(key === "ollama_base_url" ? "ollama" : "openrouter")}
+                        onClick={() => test(provider)}
                         disabled={!!testing}
                       >
-                        {testing === (key === "ollama_base_url" ? "ollama" : "openrouter")
-                          ? "Prüfe …"
-                          : "Verbindung testen"}
+                        {testing === provider ? (
+                          <Loader2 size={15} className="spin" aria-hidden="true" />
+                        ) : null}
+                        {testing === provider ? "Prüfe …" : "Verbindung testen"}
                       </button>
-                      {testResult[
-                        key === "ollama_base_url" ? "ollama" : "openrouter"
-                      ] ? (
-                        <span
-                          className={
-                            testResult[
-                              key === "ollama_base_url" ? "ollama" : "openrouter"
-                            ].ok
-                              ? "msg-ok"
-                              : "msg-error"
-                          }
-                        >
-                          {
-                            testResult[
-                              key === "ollama_base_url" ? "ollama" : "openrouter"
-                            ].message
-                          }
+                      {testState ? (
+                        <span className={testState.ok ? "msg-ok" : "msg-error"} role="status">
+                          {testState.ok ? (
+                            <CheckCircle2 size={16} aria-hidden="true" />
+                          ) : (
+                            <AlertTriangle size={16} aria-hidden="true" />
+                          )}
+                          {testState.message}
                         </span>
                       ) : null}
                     </div>

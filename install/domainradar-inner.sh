@@ -3,6 +3,10 @@
 # Versions-Marker: DOMAINRADAR-INNER-VERSION 5
 set -Eeuo pipefail
 
+# pct exec liefert je nach PVE-Version einen reduzierten PATH – /usr/local/bin
+# fehlt dort häufig (npm/node/CLI-Wrapper landen dort).
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 APP_DIR="${APP_DIR:-/opt/domainradar}"
 APP_USER="${APP_USER:-domainradar}"
 APP_PORT="${APP_PORT:-8477}"
@@ -29,12 +33,27 @@ for _ in 1 2 3 4 5; do
 done
 [ "$dns_ok" -eq 1 ] || { msg_error "Keine DNS-Auflösung für deb.debian.org nach 10s – apt wird scheitern (Netz/DHCP prüfen)"; exit 1; }
 
+# apt-Lock durch apt-daily o. ä.: bis zu 5 Versuche im 10-s-Abstand.
+apt_retry() {
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if "$@"; then return 0; fi
+    msg_info "apt belegt/fehlgeschlagen – neuer Versuch in 10 s ($attempt/5)"
+    sleep 10
+  done
+  return 1
+}
+
 msg_info "Installiere Pakete"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y --no-install-recommends \
+apt_retry apt-get update -qq
+apt_retry apt-get install -y --no-install-recommends \
   python3 python3-venv python3-pip sqlite3 curl ca-certificates \
   nodejs npm
+apt-get check >/dev/null 2>&1 || { msg_error "apt-get check meldet defekte Abhängigkeiten"; exit 1; }
+for pkg in python3 python3-venv python3-pip sqlite3 curl ca-certificates nodejs npm; do
+  dpkg -s "$pkg" >/dev/null 2>&1 || { msg_error "Paket '$pkg' fehlt nach apt install – Installation unbrauchbar"; exit 1; }
+done
 if [ "${INSTALL_OLLAMA:-0}" = "1" ]; then
   msg_info "Installiere Ollama (CPU-Inferenz)"
   curl -fsSL https://ollama.com/install.sh | sh || \
@@ -100,6 +119,10 @@ else
 fi
 
 msg_info "Konfiguration (.env)"
+# Effektiver API-Token: neuer Wert aus dem Installer-Aufruf, sonst der beim
+# Update aus der bestehenden .env erhaltene. Wird auch für den Health-Check
+# unten gebraucht (mit Token antwortet /api/health sonst mit 401).
+EFFECTIVE_API_TOKEN="${DOMAINRADAR_API_TOKEN:-$EXISTING_API_TOKEN}"
 # umask 077: die Datei (Secrets) ist von der ersten Sekunde an 600,
 # kein kurzes 644-Fenster zwischen cat und chmod.
 ( umask 077; cat > "$APP_DIR/.env" <<EOF
@@ -154,8 +177,10 @@ done
 
 msg_info "Warte auf API"
 api_ok=0
+health_curl=(-fs -m 2)
+[ -n "$EFFECTIVE_API_TOKEN" ] && health_curl+=(-H "Authorization: Bearer $EFFECTIVE_API_TOKEN")
 for _ in $(seq 1 30); do
-  if curl -fs -m 2 "http://127.0.0.1:$APP_PORT/api/health" >/dev/null 2>&1; then
+  if curl "${health_curl[@]}" "http://127.0.0.1:$APP_PORT/api/health" >/dev/null 2>&1; then
     msg_ok "API antwortet auf Port $APP_PORT"
     api_ok=1
     break
@@ -163,5 +188,8 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 [ "$api_ok" -eq 1 ] || { msg_error "API antwortet nicht auf Port $APP_PORT – Details: journalctl -u domainradar-api"; exit 1; }
+
+# Staging aufräumen (nur nach Erfolg – bei Fehlern bleibt es zur Diagnose liegen)
+rm -rf /root/domainradar-src /root/domainradar-inner.sh
 
 msg_ok "Installation abgeschlossen"

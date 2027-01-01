@@ -61,6 +61,18 @@ lvmthin: local-lvm
 	content rootdir,images
 CFG
 
+# Variante für den Fallback-Test: local darf ebenfalls rootdir
+cat > "$MOCK/storage-both.cfg" <<'CFG'
+dir: local
+	path /var/lib/vz
+	content rootdir,iso,vztmpl,backup
+
+lvmthin: local-lvm
+	thinpool pve/data
+	vgname pve
+	content rootdir,images
+CFG
+
 # --- pct ---------------------------------------------------------------------
 cat > "$MOCK/bin/pct" <<'MOCK'
 #!/usr/bin/env bash
@@ -94,6 +106,12 @@ case "$cmd" in
   config)
     echo "hostname: domainradar"
     echo "description: domainradar - Radar fuer neue .de-Domains"
+    # PVE 9: --onboot 1 bei pct create wird ignoriert; erst pct set wirkt.
+    if [ -f "${MOCK_STATE}.onboot" ]; then
+      echo "onboot: 1"
+    else
+      echo "onboot: 0"
+    fi
     ;;
   exec)
     shift
@@ -161,9 +179,15 @@ case "$cmd" in
       exit 1
     fi
     echo "${2:-}" >> "${MOCK_STATE}.created"
+    # PVE-9-Verhalten nachbilden: pct create setzt onboot NICHT selbst.
+    rm -f "${MOCK_STATE}.onboot"
     exit 0
     ;;
   set)
+    # pct set <id> --onboot 1 → onboot-Zustand für pct config merken
+    case " $* " in
+      *" --onboot 1 "*) touch "${MOCK_STATE}.onboot" ;;
+    esac
     exit 0
     ;;
   *)
@@ -206,6 +230,18 @@ for a in "$@"; do
   case "$a" in
     /cluster/nextid)
       echo "106"
+      exit 0
+      ;;
+    */storage/*/status)
+      # Freiraum je Storage (Bytes), steuerbar per Env für Reserve-/Fallback-Tests
+      if [ "${MOCK_PVESH_STATUS_FAIL:-0}" = "1" ]; then exit 1; fi
+      st="${a#*/storage/}"; st="${st%/status}"
+      case "$st" in
+        local-lvm) av="${MOCK_AVAIL_LOCAL_LVM:-204800000000}" ;;
+        local)     av="${MOCK_AVAIL_LOCAL:-204800000000}" ;;
+        *)         av="${MOCK_AVAIL_OTHER:-204800000000}" ;;
+      esac
+      printf '{\n  "total" : 214748364800,\n  "avail" : %s,\n  "used" : 10485760000\n}\n' "$av"
       exit 0
       ;;
     */status)
@@ -364,6 +400,22 @@ if grep -q -- "--onboot 1" "$MOCK_STATE"; then
 else
   bad "onboot fehlt"
 fi
+if grep -q "pct set 250 --onboot 1" "$MOCK_STATE"; then
+  ok "onboot wird explizit per pct set gesetzt und geprüft (PVE-9-Fix)"
+else
+  bad "pct set --onboot 1 fehlt (PVE 9 ignoriert --onboot bei pct create)"
+fi
+CREATE_LINE="$(grep -m1 '^pct create 250' "$MOCK_STATE" || true)"
+if [[ "$CREATE_LINE" == *"--features nesting=1,keyctl=1"* ]]; then
+  ok "Features nesting=1,keyctl=1 gesetzt"
+else
+  bad "Features unvollständig: $CREATE_LINE"
+fi
+if LC_ALL=C grep -q '[^ -~]' <<< "$CREATE_LINE"; then
+  bad "pct create enthält Nicht-ASCII-Zeichen (description)"
+else
+  ok "pct create ist ASCII-only (description)"
+fi
 if grep -q "pvesh get /cluster/nextid" "$MOCK_STATE"; then
   bad "pvesh wird trotz --id 250 abgewertet"
 else
@@ -518,6 +570,69 @@ echo "== Freiraum-Check graceful =="
 OUT_SP="$(MOCK_PVESH_STATUS_FAIL=1 bash "$INSTALLER" --id 262 2>&1 || true)"
 if grep -q "Freiraum auf 'local-lvm' nicht ermittelbar" <<< "$OUT_SP"; then ok "pvesh-Fehler im Freiraum-Check -> nur Warnung"; else bad "pvesh-Fehler nicht graceful behandelt: $OUT_SP"; fi
 if grep -q "create 262" "$MOCK_STATE"; then ok "Installation läuft trotz pvesh-Fehler weiter (pct create erreicht)"; else bad "pct create 262 fehlt nach pvesh-Fehler"; fi
+
+# ── 10. Storage-Auswahl mit Reserve + Fallback ───────────────────────────────
+echo "== Storage-Auswahl (Thin-Reserve, Fallback, kein Platz) =="
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
+# Thin-Pool 1 GB frei (Reserve verletzt), dir-Storage 200 GB frei → local
+MOCK_AVAIL_LOCAL_LVM=1073741824 PVE_STORAGE_CFG="$MOCK/storage-both.cfg" bash "$INSTALLER" --id 266 >/dev/null 2>&1 || true
+if grep -q -- "--rootfs local:8" "$MOCK_STATE"; then
+  ok "Voller Thin-Pool -> Fallback auf dir-Storage"
+else
+  bad "Kein Fallback bei vollem Thin-Pool: $(grep -o -- '--rootfs [^ ]*' "$MOCK_STATE" | head -1)"
+fi
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
+OUT_NS="$(MOCK_AVAIL_LOCAL_LVM=1073741824 MOCK_AVAIL_LOCAL=1073741824 bash "$INSTALLER" --id 267 2>&1 || true)"
+if grep -q "Kein Storage mit genügend freiem Platz" <<< "$OUT_NS"; then
+  ok "Nirgends genug Platz -> klarer Abbruch vor pct create"
+else
+  bad "Kein-Platz-Fall nicht sauber: $OUT_NS"
+fi
+if grep -q "create 267" "$MOCK_STATE"; then
+  bad "pct create wurde trotz fehlendem Platz aufgerufen"
+else
+  ok "kein pct create bei fehlendem Platz"
+fi
+
+# ── 11. --ctid-Alias, Token-Verifikation, --update ohne Container ───────────
+echo "== Alias / Token / Update-Fehlerfall =="
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
+bash "$INSTALLER" --ctid 264 >/dev/null 2>&1 || true
+if grep -q "create 264" "$MOCK_STATE"; then
+  ok "--ctid wird als Alias für --id erkannt"
+else
+  bad "--ctid nicht erkannt"
+fi
+: > "$MOCK_STATE"; : > "${MOCK_STATE}.created"
+OUT_TK="$(bash "$INSTALLER" --id 265 --api-token geheim123 2>&1 || true)"
+if grep -q "Authorization: Bearer geheim123" "$MOCK_STATE"; then
+  ok "Health-Check sendet Bearer-Token (Installation mit --api-token klappt)"
+else
+  bad "Health-Check ohne Bearer-Token trotz --api-token"
+fi
+if grep -q "API-Schutz aktiv" <<< "$OUT_TK"; then
+  ok "Summary meldet aktiven Token-Schutz"
+else
+  bad "Summary meldet Token-Schutz nicht: $OUT_TK"
+fi
+OUT_UN="$(bash "$INSTALLER" --update 2>&1 || true)"
+if grep -q "Kein Container 'domainradar' gefunden" <<< "$OUT_UN"; then
+  ok "--update ohne bestehenden Container meldet klar"
+else
+  bad "--update ohne Container unklar: $OUT_UN"
+fi
+
+# Inner: Health-Check mit Token + apt-Retry + PATH gesetzt
+if grep -q "Authorization: Bearer \$EFFECTIVE_API_TOKEN" "$ROOT/install/domainradar-inner.sh"; then
+  ok "Inner-Health-Check sendet Bearer-Token"
+else
+  bad "Inner-Health-Check ohne Bearer-Token"
+fi
+if grep -q "apt_retry" "$ROOT/install/domainradar-inner.sh"; then
+  ok "Inner hat apt-Lock-Retry"
+else
+  bad "apt-Lock-Retry fehlt im Inner"
+fi
 
 echo
 echo "-----------------------------------------"

@@ -31,10 +31,20 @@ function authHeaders() {
 }
 
 async function requestJSON(path, options = {}) {
-  const resp = await fetch(`${BASE}${path}`, {
-    headers: { Accept: "application/json", ...authHeaders(), ...(options.headers || {}) },
-    ...options,
-  });
+  let resp;
+  try {
+    resp = await fetch(`${BASE}${path}`, {
+      headers: { Accept: "application/json", ...authHeaders(), ...(options.headers || {}) },
+      ...options,
+    });
+  } catch {
+    // Kein Netz / Server down: verständliche Meldung statt "Failed to fetch"
+    const err = new Error(
+      "Server nicht erreichbar. Bitte Verbindung prüfen und erneut versuchen.",
+    );
+    err.network = true;
+    throw err;
+  }
   let body = null;
   try {
     body = await resp.json();
